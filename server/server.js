@@ -12,12 +12,21 @@ ffmpeg.setFfmpegPath(ffmpegPath);
 
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 
-if (!process.env.OPENAI_API_KEY) {
-  console.error("❌ Brak klucza OPENAI_API_KEY – sprawdź plik .env w głównym katalogu projektu");
-  process.exit(1);
+// Priorytet klucza: 1) OPENAI_API_KEY w .env (katalog główny) przy starcie serwera
+//                 2) brak / nieprawidłowy w .env → użytkownik wkleja w UI → POST /api/set-key (tylko do restartu Node)
+const OPENAI_KEY_PLACEHOLDER = 'sk-not-configured-use-ui-or-env';
+
+function isOpenAiKeyConfigured() {
+  const k = (process.env.OPENAI_API_KEY || '').trim();
+  if (!k) return false;
+  if (k === 'your_openai_api_key_here') return false;
+  if (k === OPENAI_KEY_PLACEHOLDER) return false;
+  return k.startsWith('sk-');
 }
 
-
+if (!isOpenAiKeyConfigured()) {
+  console.warn('⚠️  Brak ważnego OPENAI_API_KEY w .env — serwer działa. Ustaw klucz w pliku .env i zrestartuj backend albo dodaj go w aplikacji.');
+}
 
 
 const app = express();
@@ -53,7 +62,8 @@ function calculateCost(model, inputTokens, outputTokens = 0) {
   
   const modelCost = costs[model] || costs['gpt-3.5-turbo'];
   const inputCost = (inputTokens / 1000000) * modelCost.input;
-  const outputCost = (outputTokens / 1000000) * modelCost.output;
+  const outputRate = modelCost.output != null ? modelCost.output : 0;
+  const outputCost = (outputTokens / 1000000) * outputRate;
   
   return {
     inputCost,
@@ -62,6 +72,20 @@ function calculateCost(model, inputTokens, outputTokens = 0) {
     inputTokens,
     outputTokens
   };
+}
+
+// Wyciąga JSON z odpowiedzi modelu (czysty JSON albo blok ```json ... ```)
+function parseAssistantJson(content) {
+  if (content == null || typeof content !== 'string') {
+    throw new Error('Pusta odpowiedź modelu');
+  }
+  let s = content.trim();
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) s = fenced[1].trim();
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start !== -1 && end > start) s = s.slice(start, end + 1);
+  return JSON.parse(s);
 }
 
 // Funkcja do aktualizacji postępu przetwarzania
@@ -179,9 +203,9 @@ function estimateCosts(fileSize, duration, isVideo = false) {
   };
 }
 
-// Konfiguracja OpenAI z timeout
+// Konfiguracja OpenAI z timeout (klucz z .env lub później /api/set-key)
 const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
+  apiKey: (process.env.OPENAI_API_KEY || '').trim() || OPENAI_KEY_PLACEHOLDER,
   timeout: 1800000, // 30 minut timeout dla bardzo długich plików (90+ minut)
   maxRetries: 2
 });
@@ -655,7 +679,7 @@ async function analyzeSentiment(transcription, summary = null) {
       messages: [
         {
           role: "system",
-          content: "Jesteś ekspertem w analizie sentymentu. Przeanalizuj poniższy tekst i określ:\n1. Ogólny sentyment (pozytywny/neutralny/negatywny)\n2. Intensywność (1-10, gdzie 1=bardzo słaby, 10=bardzo silny)\n3. Krótkie uzasadnienie\nOdpowiedz w formacie JSON: {\"sentiment\": \"pozytywny\", \"intensity\": 7, \"reason\": \"tekst zawiera pozytywne emocje\"}"
+          content: "Jesteś ekspertem w analizie sentymentu. Przeanalizuj poniższy tekst i określ:\n1. Ogólny sentyment (pozytywny/neutralny/negatywny)\n2. Intensywność (1-10, gdzie 1=bardzo słaby, 10=bardzo silny)\n3. Krótkie uzasadnienie\nZwróć wyłącznie jeden obiekt JSON z polami: sentiment, intensity, reason (bez markdown, bez ```)."
         },
         {
           role: "user",
@@ -663,7 +687,8 @@ async function analyzeSentiment(transcription, summary = null) {
         }
       ],
       max_tokens: 300,
-      temperature: 0.3
+      temperature: 0.3,
+      response_format: { type: 'json_object' }
     });
     
     // Śledzenie kosztów
@@ -671,8 +696,10 @@ async function analyzeSentiment(transcription, summary = null) {
     const outputTokens = completion.usage.completion_tokens;
     addCost('gpt-4o-mini', inputTokens, outputTokens, 'Analiza sentymentu');
     
+    const raw = completion.choices[0].message.content;
+    const parsed = parseAssistantJson(raw);
     console.log('✅ Analiza sentymentu zakończona');
-    return JSON.parse(completion.choices[0].message.content);
+    return parsed;
   } catch (error) {
     console.error('❌ Błąd analizy sentymentu:', error);
     return { sentiment: "neutralny", intensity: 5, reason: "Nie udało się przeanalizować" };
@@ -771,6 +798,17 @@ app.post('/api/process', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Brak pliku' });
+    }
+
+    if (!isOpenAiKeyConfigured()) {
+      try {
+        await fs.remove(req.file.path);
+      } catch (_) { /* ignore */ }
+      return res.status(401).json({
+        error: 'Brak skonfigurowanego klucza OpenAI',
+        code: 'OPENAI_KEY_MISSING',
+        hint: 'Ustaw klucz w aplikacji albo OPENAI_API_KEY w pliku .env w katalogu głównym projektu.'
+      });
     }
 
     // Inicjalizacja postępu
@@ -874,6 +912,17 @@ app.post('/api/process-mini', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Brak pliku' });
+    }
+
+    if (!isOpenAiKeyConfigured()) {
+      try {
+        await fs.remove(req.file.path);
+      } catch (_) { /* ignore */ }
+      return res.status(401).json({
+        error: 'Brak skonfigurowanego klucza OpenAI',
+        code: 'OPENAI_KEY_MISSING',
+        hint: 'Ustaw klucz w aplikacji albo OPENAI_API_KEY w pliku .env w katalogu głównym projektu.'
+      });
     }
 
     // Inicjalizacja postępu
@@ -984,8 +1033,8 @@ app.get('/api/health', (req, res) => {
 
 // Endpoint do sprawdzania czy klucz API jest ustawiony
 app.get('/api/check-key', (req, res) => {
-  res.json({ 
-    hasKey: !!process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY !== 'your_openai_api_key_here'
+  res.json({
+    hasKey: isOpenAiKeyConfigured()
   });
 });
 
@@ -1020,9 +1069,37 @@ app.post('/api/set-key', (req, res) => {
   });
 });
 
+// Odłączenie klucza z pamięci procesu (nie usuwa wpisu z pliku .env)
+app.post('/api/clear-key', (req, res) => {
+  delete process.env.OPENAI_API_KEY;
+
+  const OpenAI = require('openai');
+  const clearedClient = new OpenAI({
+    apiKey: OPENAI_KEY_PLACEHOLDER,
+    timeout: 1800000,
+    maxRetries: 2
+  });
+  Object.assign(openai, clearedClient);
+
+  console.log('🔌 Klucz OpenAI odłączony (tylko pamięć Node; .env bez zmian)');
+  res.json({
+    success: true,
+    hasKey: false,
+    message: 'Klucz usunięty z pamięci serwera. Jeśli OPENAI_API_KEY jest w pliku .env, wróci po restarcie backendu.'
+  });
+});
+
 // Endpoint do tłumaczenia
 app.post('/api/translate', async (req, res) => {
   try {
+    if (!isOpenAiKeyConfigured()) {
+      return res.status(401).json({
+        error: 'Brak skonfigurowanego klucza OpenAI',
+        code: 'OPENAI_KEY_MISSING',
+        hint: 'Ustaw klucz w aplikacji albo OPENAI_API_KEY w pliku .env.'
+      });
+    }
+
     const { text, targetLanguage = 'en' } = req.body;
     
     if (!text) {

@@ -1,235 +1,93 @@
-# Gen Podsum AI - Generator Podsumowań Audio-Wideo
+# 🎙 Gen Podsum AI
 
-Aplikacja React do generowania podsumowań z plików audio/wideo. Aplikacja zamienia nagrania na tekst (transkrypcja) i tworzy streszczenia oraz najważniejsze punkty.
+[![Wersja](https://img.shields.io/badge/wersja-1.0.0-blue.svg)]()
+[![Stack](https://img.shields.io/badge/stack-HTML5%20%7C%20Vanilla%20JS%20%7C%20CSS3-333.svg)](https://developer.mozilla.org/)
+[![Licencja](https://img.shields.io/badge/licencja-MIT-green.svg)]()
+[![Status](https://img.shields.io/badge/status-demo-orange.svg)]()
 
-## 🚀 Status projektu
+## 📌 O projekcie
 
-### V1 (Audio Only) - GOTOWE ✅
-- ✅ Upload plików audio/wideo
-- ✅ Ekstrakcja audio z wideo
-- ✅ Transkrypcja (Whisper API) - symulacja
-- ✅ Streszczenie i lista najważniejszych punktów (GPT) - symulacja
-- ✅ Pasek postępu
-- ✅ Kopiowanie i pobieranie wyników
+**Gen Podsum AI** to lekka aplikacja w przeglądarce: wgrywasz nagranie audio lub wideo, otrzymujesz transkrypcję (Whisper), streszczenie z kluczowymi punktami oraz analizę sentymentu przy użyciu modeli GPT.  
+Klucz **OpenAI API** podajesz wyłącznie w interfejsie i jest on przechowywany w **`sessionStorage`** — **nie ma backendu**, danych na serwerze ani zapisu klucza w repozytorium.
 
-### V2 (AI Integration) - GOTOWE ✅
-- ✅ **Backend Node.js/Express** z integracją API
-- ✅ **Whisper API** - rzeczywista transkrypcja audio
-- ✅ **GPT API** - inteligentne streszczenia i kluczowe punkty
-- ✅ **Konwersja wideo na audio** - automatyczna ekstrakcja ścieżki audio
-- ✅ **Obsługa wielu formatów** - MKV, MP4, AVI, MOV, WMV, FLV, WebM, M4V, 3GP, OGV, TS, MTS, M2TS
-- ✅ **Bezpieczeństwo** - walidacja plików, limity rozmiaru, CORS
-- ✅ **Automatyczne uruchamianie** - skrypty dla Windows
+## ✨ Funkcje
 
-**📖 Dokumentacja V2:** [README_V2.md](./README_V2.md)
+- **Transkrypcja** — OpenAI Whisper API  
+- **Streszczenie + kluczowe punkty** — GPT-4o / GPT-4o-mini (wybór w UI)  
+- **Analiza sentymentu** — na podstawie transkrypcji / treści  
+- **Szacowanie kosztów** — orientacyjny koszt przed uruchomieniem przetwarzania  
+- **Formaty** — typowe pliki **audio** (m.in. MP3, WAV, M4A, AAC, OGG, FLAC, WebM jako audio) oraz **wideo** (m.in. MP4, WebM, MOV, AVI, MKV, M4V); dokładna obsługa zależy od przeglądarki i ekstrakcji ścieżki audio przed wysłaniem do API
 
-## 📈 Plan rozwoju
+## 🖥 Demo
 
-### V3 – Audio + Wizja
-- Analiza wizualna nagrań (OCR lub GPT Vision)
-- Wyciąganie kodu i slajdów z prezentacji
-- Pole z kodem do łatwego kopiowania
-- Krótki opis kodu (1–2 zdania)
+**Konfiguracja i upload** — klucz API, koszty, formaty, wybór modelu, plik do przetworzenia:
 
-### V4 – Opcje zaawansowane
-- Wybór języka streszczenia
-- Ustalanie długości streszczenia (krótkie/długie)
-- Eksport streszczenia (TXT, PDF, DOCX)
-- Timestamps w transkrypcji
+![Konfiguracja i upload — Gen Podsum AI](docs/Demo1.png)
 
-### V5 – UX i optymalizacja
-- Obsługa większych plików (chunking)
-- Cache i historia przetwarzania
-- Tryb PWA (aplikacja mobilna)
-- Real-time progress updates
+**Wyniki** — najważniejsze punkty oraz analiza sentymentu:
 
-### V6 – Funkcje dodatkowe
-- Logowanie i zapisywanie streszczeń w profilu użytkownika
-- Import z YouTube i wyszukiwanie w transkrypcji
-- API rate limiting i monitoring
+![Wyniki — kluczowe punkty i sentyment](docs/Demo2.png)
 
-## 🛠️ Instalacja
+## 🛠 Tech Stack
 
-### Szybkie uruchomienie V2
+| Warstwa        | Technologia                                      |
+|----------------|--------------------------------------------------|
+| Frontend       | HTML5 / Vanilla JS / CSS3                        |
+| Transkrypcja   | OpenAI Whisper API                             |
+| Analiza        | GPT-4o / GPT-4o-mini                             |
+| Storage        | `sessionStorage` (klucz API), brak bazy danych   |
 
-**Windows:**
-```bash
-# Uruchom skrypt automatyczny
-start_v2.bat
-# lub
-powershell -ExecutionPolicy Bypass -File start_v2.ps1
-```
+## 🚀 Uruchomienie
 
-### Ręczna instalacja
+1. **Sklonuj repozytorium**  
+   `git clone <url-repozytorium>`  
+   `cd Gen_Podsum_AI`
+2. **Otwórz** `index.html` **w przeglądarce** (lub użyj rozszerzenia typu Live Server / podglądu lokalnego).
+3. **Wklej klucz OpenAI** w polu w aplikacji (zostanie zapisany tylko w `sessionStorage` na czas sesji karty).
 
-#### Wymagania
-- Node.js (wersja 16 lub nowsza)
-- OpenAI API Key
-- npm lub yarn
+## 🔐 Bezpieczeństwo klucza API
 
-#### Kroki instalacji
+- Klucz **nie** powinien trafiać do kodu źródłowego, commitów ani historii **git**.  
+- W tej wersji żyje wyłącznie w **`sessionStorage`** — po zamknięciu karty / sesji zwykle znika.  
+- Rozwiązanie jest **do demo i własnego użytku**; **nie** nadaje się do produkcji z kluczami użytkowników końcowych bez backendu i bezpiecznego proxy.
 
-1. **Zainstaluj Node.js**
-   - Pobierz z [nodejs.org](https://nodejs.org/)
+## 💰 Szacowane koszty OpenAI
 
-2. **Sklonuj projekt**
-   ```bash
-   git clone <repository-url>
-   cd Gen_Podsum_AI
-   ```
+Ceny API się zmieniają — poniżej **orientacyjne** wartości do planowania budżetu:
 
-3. **Skonfiguruj API Keys**
-   ```bash
-   cd server
-   cp env.example .env
-   # Edytuj .env i dodaj OPENAI_API_KEY
-   ```
+| Model           | ~Koszt                          |
+|-----------------|----------------------------------|
+| Whisper         | ok. **$0.006 / min** audio       |
+| GPT-4o          | ok. **$0.01–0.03 / plik** (zależy od długości tekstu) |
+| GPT-4o-mini     | ok. **$0.001–0.005 / plik**     |
 
-4. **Zainstaluj zależności**
-   ```bash
-   # Backend
-   cd server
-   npm install
-   
-   # Frontend
-   cd ..
-   npm install
-   ```
-
-5. **Uruchom aplikację**
-   ```bash
-   # Terminal 1 - Backend
-   cd server
-   npm start
-   
-   # Terminal 2 - Frontend
-   npm start
-   ```
-
-6. **Otwórz przeglądarkę**
-   - Frontend: http://localhost:3000
-   - Backend: http://localhost:5000
+*Szczegóły: [OpenAI Pricing](https://openai.com/pricing).*
 
 ## 📁 Struktura projektu
 
 ```
 Gen_Podsum_AI/
-├── src/                    # Frontend React
-│   ├── App.jsx            # Główny komponent aplikacji
-│   ├── App.css            # Style CSS
-│   ├── index.jsx          # Punkt wejścia aplikacji
-│   └── index.css          # Globalne style
-├── server/                 # Backend Node.js
-│   ├── server.js          # Główny serwer Express
-│   ├── package.json       # Zależności backend
-│   ├── .env              # Zmienne środowiskowe
-│   └── .gitignore        # Git ignore dla backend
-├── public/                 # Pliki publiczne
-│   ├── index.html         # Główny plik HTML
-│   └── manifest.json      # Manifest PWA
-├── package.json           # Zależności frontend
-├── tsconfig.json          # Konfiguracja TypeScript
-├── start_v2.bat          # Skrypt uruchomienia (Windows)
-├── start_v2.ps1          # Skrypt uruchomienia (PowerShell)
-├── README_V2.md          # Dokumentacja V2
-└── README.md             # Ta dokumentacja
+├── index.html          # Aplikacja (UI + logika po stronie klienta)
+├── README.md           # Ten plik
+├── docs/
+│   ├── README.md       # Plany rozwoju (bez opisu bieżącej wersji)
+│   ├── Demo1.png       # Zrzut: konfiguracja, upload, wybór modelu
+│   └── Demo2.png       # Zrzut: wyniki (punkty, sentyment)
+├── .gitignore
+└── LICENSE             # (opcjonalnie) licencja MIT
 ```
 
-## 🛠️ Technologie
+*Jeśli w repozytorium współistnieją inne katalogi (np. starszy stack), traktuj powyższe jako docelowy układ wersji „tylko frontend”.*
 
-### Frontend
-- **React 18** - Framework UI
-- **JavaScript/JSX** - Logika aplikacji
-- **CSS3** - Stylowanie
-- **HTML5** - Struktura
+## 🗺 Roadmap
 
-### Backend
-- **Node.js** - Runtime JavaScript
-- **Express.js** - Framework serwera
-- **OpenAI API** - Whisper (transkrypcja) + GPT (streszczenie)
-- **FFmpeg** - Konwersja wideo na audio
-- **Multer** - Obsługa upload plików
-- **CORS** - Cross-origin resource sharing
+Krótkie kierunki — **szczegóły i długoterminowe pomysły**: [docs/README.md](docs/README.md).
 
-## 🔌 API Integration (V2 - Zaimplementowane)
+- [ ] Backend (Node.js / FastAPI) z bezpiecznym proxy do API  
+- [ ] Obsługa plików **> 25 MB** (dzielenie / chunking)  
+- [ ] **Historia analiz** w `localStorage` lub zapis po stronie serwera  
 
-### Backend Endpoints
+## 👤 Autor
 
-#### POST `/api/process`
-Przetwarza plik audio/wideo i zwraca transkrypcję, streszczenie i kluczowe punkty.
-
-**Request:**
-```javascript
-const formData = new FormData();
-formData.append('file', audioVideoFile);
-
-const response = await fetch('http://localhost:5000/api/process', {
-  method: 'POST',
-  body: formData
-});
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "transcription": "Transkrypcja audio...",
-  "summary": "Streszczenie treści...",
-  "keyPoints": ["Punkt 1", "Punkt 2", "Punkt 3"],
-  "originalFileName": "nazwa_pliku.mp4"
-}
-```
-
-#### GET `/api/health`
-Sprawdza status serwera.
-
-### Obsługiwane formaty
-- **Audio:** MP3, WAV, M4A, AAC, OGG
-- **Video:** MP4, AVI, MOV, WMV, FLV, WebM, M4V, 3GP, OGV, TS, MTS, M2TS, MKV
-
-### Bezpieczeństwo
-- Limit rozmiaru pliku: 100MB
-- Walidacja typów plików
-- Automatyczne czyszczenie plików tymczasowych
-- CORS skonfigurowany dla localhost
-
-## 🚀 Rozwój
-
-### Dodanie nowych funkcjonalności
-
-1. **V3 - Audio + Wizja**
-   - Dodaj komponenty do analizy wizualnej
-   - Integracja z GPT Vision API
-   - Komponent do wyświetlania kodu
-
-2. **V4 - Opcje zaawansowane**
-   - Dodaj selektor języka
-   - Dodaj opcje długości streszczenia
-   - Implementuj eksport PDF/DOCX
-
-3. **V5 - UX i optymalizacja**
-   - Dodaj cache dla wyników
-   - Implementuj PWA
-   - Optymalizuj obsługę dużych plików
-
-### 🐛 Rozwiązywanie problemów
-
-#### Błąd: "OPENAI_API_KEY is not defined"
-- Sprawdź czy plik `.env` istnieje w katalogu `server/`
-- Upewnij się, że klucz API jest poprawnie ustawiony
-
-#### Błąd: "Port 5000 is already in use"
-- Zmień port w pliku `server/.env`: `PORT=5001`
-- Zaktualizuj `API_BASE_URL` w `src/App.jsx`
-
-#### Błąd konwersji wideo
-- Upewnij się, że plik wideo nie jest uszkodzony
-- Sprawdź czy format jest obsługiwany
-
-## Licencja
-
-MIT License - zobacz plik LICENSE dla szczegółów.
-
-## Autor
-
-Gen Podsum AI Team 
+**Mirosław** — [GitHub @Miroslaw7224](https://github.com/Miroslaw7224)  
+Email: [miro.job7224@gmail.com](mailto:miro.job7224@gmail.com)

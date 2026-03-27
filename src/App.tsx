@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Upload, FileAudio, FileVideo, Mic, Download, Copy, Check, DollarSign, RefreshCw, Calculator } from 'lucide-react';
 import LandingPage from './LandingPage';
 import './App.css';
@@ -66,7 +66,6 @@ function App() {
   const [showLanding, setShowLanding] = useState(true);
   const [file, setFile] = useState<File | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [progress, setProgress] = useState(0);
   const [result, setResult] = useState<SummaryResult | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -91,6 +90,9 @@ function App() {
   // Konfiguracja API
   const API_BASE_URL = 'http://localhost:5001';
 
+  /** true od kliknięcia „Generuj” do końca fetch — podczas uploadu serwer jeszcze nie ustawia processingProgress */
+  const jobInFlightRef = useRef(false);
+
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFile = event.target.files?.[0];
     if (selectedFile) {
@@ -102,8 +104,8 @@ function App() {
   const handleSubmit = async () => {
     if (!file) return;
 
+    jobInFlightRef.current = true;
     setIsProcessing(true);
-    setProgress(0);
     setError(null);
     
     // Inicjalizuj postęp
@@ -124,9 +126,6 @@ function App() {
       const formData = new FormData();
       formData.append('file', file);
 
-      // Symulacja postępu podczas upload
-      setProgress(10);
-
       // Wysyłanie pliku do API
       const endpoint = selectedModel === 'gpt-4o-mini' ? '/api/process-mini' : '/api/process';
       const response = await fetch(`${API_BASE_URL}${endpoint}`, {
@@ -139,7 +138,6 @@ function App() {
         throw new Error(errorData.error || 'Błąd podczas przetwarzania pliku');
       }
 
-      setProgress(100);
       const result = await response.json();
       setResult(result);
       
@@ -150,8 +148,8 @@ function App() {
       console.error('Błąd podczas przetwarzania:', error);
       setError(error instanceof Error ? error.message : 'Nieznany błąd');
     } finally {
+      jobInFlightRef.current = false;
       setIsProcessing(false);
-      setProgress(0);
       setProcessingProgress({
         isProcessing: false,
         currentStep: '',
@@ -209,19 +207,6 @@ function App() {
     }
   };
 
-  const fetchProgress = async () => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/progress`);
-      if (response.ok) {
-        const data = await response.json();
-        console.log('📊 Otrzymano postęp:', data.progress);
-        setProcessingProgress(data.progress);
-      }
-    } catch (error) {
-      console.error('Błąd pobierania postępu:', error);
-    }
-  };
-
   // Sprawdź czy backend ma klucz API
   const checkApiKey = async () => {
     try {
@@ -265,28 +250,63 @@ function App() {
     }
   };
 
+  const clearApiKey = async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/clear-key`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        setHasApiKey(false);
+        setApiKeyMessage(typeof data.message === 'string' ? data.message : 'Klucz odłączony od serwera.');
+        setTimeout(() => setApiKeyMessage(''), 5000);
+        await checkApiKey();
+      } else {
+        setApiKeyMessage(data.error || 'Nie udało się odłączyć klucza');
+      }
+    } catch {
+      setApiKeyMessage('Błąd połączenia z serwerem');
+    }
+  };
+
   // Pobierz koszty i sprawdź klucz przy załadowaniu komponentu
   useEffect(() => {
     fetchCosts();
     checkApiKey();
   }, []);
 
-  // Śledź postęp przetwarzania
+  // Postęp na żywo: polling dopóki trwa żądanie (upload + praca serwera).
+  // Nie wolno uzależniać interwału od processingProgress.isProcessing — podczas uploadu
+  // dużego pliku backend zwraca jeszcze isProcessing: false i nadpisywałby stan Reacta.
   useEffect(() => {
-    let interval: NodeJS.Timeout;
-    
-    if (processingProgress.isProcessing) {
-      console.log('🔄 Uruchamiam śledzenie postępu...');
-      interval = setInterval(fetchProgress, 1000); // Sprawdzaj co sekundę
-    }
-    
-    return () => {
-      if (interval) {
-        console.log('🛑 Zatrzymuję śledzenie postępu...');
-        clearInterval(interval);
+    if (!isProcessing) return;
+
+    const pullProgress = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/progress`);
+        if (!response.ok) return;
+        const data = await response.json();
+        const srv = data.progress as ProcessingProgress;
+        const waitingUpload = jobInFlightRef.current && !srv.isProcessing;
+
+        setProcessingProgress((prev) => ({
+          ...srv,
+          isProcessing: srv.isProcessing || jobInFlightRef.current,
+          currentStep: waitingUpload
+            ? 'Przesyłanie pliku na serwer…'
+            : srv.currentStep || prev.currentStep,
+          progress: srv.isProcessing ? srv.progress : waitingUpload ? Math.max(prev.progress, 3) : srv.progress,
+          fileName: srv.fileName || prev.fileName,
+          startTime: srv.startTime != null ? srv.startTime : prev.startTime,
+          estimatedTime: srv.estimatedTime ?? prev.estimatedTime,
+        }));
+      } catch (e) {
+        console.error('Błąd pobierania postępu:', e);
       }
     };
-  }, [processingProgress.isProcessing]);
+
+    void pullProgress();
+    const interval = setInterval(() => void pullProgress(), 600);
+    return () => clearInterval(interval);
+  }, [isProcessing]);
 
   // Funkcja do szacowania kosztów
   const estimateCosts = async (fileSize: number, duration?: number, isVideo?: boolean) => {
@@ -341,8 +361,11 @@ function App() {
             <div className="demo-banner-content">
               <div className="demo-banner-icon">💡</div>
               <div className="demo-banner-text">
-                <strong>Tryb demonstracyjny</strong>
-                <p>Aby uruchomić pełne przetwarzanie AI, dodaj klucz OpenAI API</p>
+                <strong>Brak klucza OpenAI na serwerze</strong>
+                <p>
+                  Najpierw możesz ustawić <code>OPENAI_API_KEY</code> w pliku <code>.env</code> w katalogu głównym projektu i zrestartować backend.
+                  Jeśli nie ma poprawnego klucza w <code>.env</code>, wklej go poniżej — obowiązuje tak długo, jak działa backend (nie zapisuje się do pliku).
+                </p>
               </div>
               <button 
                 className="btn btn-ghost"
@@ -377,6 +400,9 @@ function App() {
                 </p>
               </div>
             )}
+            {apiKeyMessage && !showApiKeyInput && (
+              <div className="api-key-message success api-key-banner-footer">{apiKeyMessage}</div>
+            )}
           </div>
         )}
 
@@ -386,8 +412,22 @@ function App() {
               <div className="demo-banner-icon">✓</div>
               <div className="demo-banner-text">
                 <strong>API Key skonfigurowany</strong>
-                <p>Aplikacja gotowa do przetwarzania z OpenAI Whisper i GPT</p>
+                <p>
+                  Klucz pochodzi z pliku <code>.env</code> na serwerze albo został ustawiony w tej sesji w aplikacji — możesz przetwarzać pliki (Whisper, GPT).
+                </p>
               </div>
+              <button
+                type="button"
+                className="btn btn-ghost api-key-unlink"
+                title="Usuwa klucz z pamięci serwera (nie edytuje pliku .env)"
+                onClick={() => {
+                  if (window.confirm('Odłączyć klucz OpenAI od tego serwera? Przetwarzanie AI będzie zablokowane do ponownego ustawienia klucza.')) {
+                    void clearApiKey();
+                  }
+                }}
+              >
+                Odłącz klucz
+              </button>
             </div>
           </div>
         )}
