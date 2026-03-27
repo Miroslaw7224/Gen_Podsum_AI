@@ -210,7 +210,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStartApp }) => {
       </section>
 
       <section className="architecture">
-        <div className="container">
+        <div className="container architecture-container">
           <div className="section-header">
             <h2>Architektura systemu</h2>
             <p>Przepływ danych od uploadu do wyniku</p>

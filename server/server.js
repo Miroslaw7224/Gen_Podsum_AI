@@ -982,6 +982,44 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Endpoint do sprawdzania czy klucz API jest ustawiony
+app.get('/api/check-key', (req, res) => {
+  res.json({ 
+    hasKey: !!process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY !== 'your_openai_api_key_here'
+  });
+});
+
+// Endpoint do ustawiania klucza API (tylko dla demo)
+app.post('/api/set-key', (req, res) => {
+  const { apiKey } = req.body;
+  
+  if (!apiKey || !apiKey.startsWith('sk-')) {
+    return res.status(400).json({ error: 'Nieprawidłowy format klucza API' });
+  }
+  
+  // Ustaw klucz w zmiennej środowiskowej (tylko dla bieżącej sesji)
+  process.env.OPENAI_API_KEY = apiKey;
+  
+  // Zaktualizuj klienta OpenAI
+  const OpenAI = require('openai');
+  const newOpenai = new OpenAI({
+    apiKey: apiKey,
+    timeout: 1800000,
+    maxRetries: 2
+  });
+  
+  // Zastąp globalnego klienta (hack, ale działa dla demo)
+  Object.assign(openai, newOpenai);
+  
+  console.log('✅ Klucz API został zaktualizowany');
+  
+  res.json({ 
+    success: true, 
+    message: 'Klucz API został zapisany pomyślnie',
+    hasKey: true
+  });
+});
+
 // Endpoint do tłumaczenia
 app.post('/api/translate', async (req, res) => {
   try {

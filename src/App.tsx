@@ -83,6 +83,10 @@ function App() {
     estimatedTime: null,
     fileName: ''
   });
+  const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
+  const [showApiKeyInput, setShowApiKeyInput] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [apiKeyMessage, setApiKeyMessage] = useState('');
   
   // Konfiguracja API
   const API_BASE_URL = 'http://localhost:5001';
@@ -218,9 +222,53 @@ function App() {
     }
   };
 
-  // Pobierz koszty przy załadowaniu komponentu
+  // Sprawdź czy backend ma klucz API
+  const checkApiKey = async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/check-key`);
+      if (response.ok) {
+        const data = await response.json();
+        setHasApiKey(data.hasKey);
+      }
+    } catch (error) {
+      console.error('Błąd sprawdzania klucza API:', error);
+      setHasApiKey(false);
+    }
+  };
+
+  // Ustaw klucz API
+  const setApiKey = async () => {
+    if (!apiKeyInput.trim()) {
+      setApiKeyMessage('Proszę wprowadzić klucz API');
+      return;
+    }
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/set-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: apiKeyInput })
+      });
+
+      if (response.ok) {
+        setHasApiKey(true);
+        setShowApiKeyInput(false);
+        setApiKeyInput('');
+        setApiKeyMessage('Klucz API został zapisany pomyślnie!');
+        setTimeout(() => setApiKeyMessage(''), 3000);
+      } else {
+        const data = await response.json();
+        setApiKeyMessage(data.error || 'Błąd podczas zapisywania klucza');
+      }
+    } catch (error) {
+      setApiKeyMessage('Błąd połączenia z serwerem');
+    }
+  };
+
+  // Pobierz koszty i sprawdź klucz przy załadowaniu komponentu
   useEffect(() => {
     fetchCosts();
+    checkApiKey();
   }, []);
 
   // Śledź postęp przetwarzania
@@ -286,6 +334,63 @@ function App() {
           </h1>
           <p>Generator podsumowań audio-wideo</p>
         </header>
+
+        {/* Banner demonstracyjny */}
+        {hasApiKey === false && (
+          <div className="demo-banner">
+            <div className="demo-banner-content">
+              <div className="demo-banner-icon">💡</div>
+              <div className="demo-banner-text">
+                <strong>Tryb demonstracyjny</strong>
+                <p>Aby uruchomić pełne przetwarzanie AI, dodaj klucz OpenAI API</p>
+              </div>
+              <button 
+                className="btn btn-ghost"
+                onClick={() => setShowApiKeyInput(!showApiKeyInput)}
+              >
+                {showApiKeyInput ? 'Anuluj' : 'Dodaj klucz'}
+              </button>
+            </div>
+            
+            {showApiKeyInput && (
+              <div className="api-key-form">
+                <div className="field">
+                  <label>OpenAI API Key</label>
+                  <input
+                    type="password"
+                    placeholder="sk-proj-..."
+                    value={apiKeyInput}
+                    onChange={(e) => setApiKeyInput(e.target.value)}
+                    onKeyPress={(e) => e.key === 'Enter' && setApiKey()}
+                  />
+                </div>
+                <button className="btn btn-primary" onClick={setApiKey}>
+                  Zapisz klucz
+                </button>
+                {apiKeyMessage && (
+                  <div className={`api-key-message ${hasApiKey ? 'success' : 'error'}`}>
+                    {apiKeyMessage}
+                  </div>
+                )}
+                <p className="api-key-help">
+                  Pobierz klucz z <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">platform.openai.com/api-keys</a>
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {hasApiKey === true && (
+          <div className="demo-banner success">
+            <div className="demo-banner-content">
+              <div className="demo-banner-icon">✓</div>
+              <div className="demo-banner-text">
+                <strong>API Key skonfigurowany</strong>
+                <p>Aplikacja gotowa do przetwarzania z OpenAI Whisper i GPT</p>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Komponent kosztów */}
         <div className="costs-widget">
