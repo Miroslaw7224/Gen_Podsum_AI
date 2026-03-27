@@ -1,0 +1,704 @@
+import React, { useState, useEffect } from 'react';
+import { Upload, FileAudio, FileVideo, Mic, Download, Copy, Check, DollarSign, RefreshCw, Calculator } from 'lucide-react';
+import LandingPage from './LandingPage';
+import './App.css';
+
+interface SummaryResult {
+  transcription: string;
+  summary: string;
+  keyPoints: string[];
+  sentiment: {
+    sentiment: string;
+    intensity: number;
+    reason: string;
+  };
+  questions: string[];
+}
+
+interface CostData {
+  totalCost: number;
+  totalTokens: number;
+  requests: number;
+  lastReset: string;
+  history: Array<{
+    timestamp: string;
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    cost: number;
+    description: string;
+  }>;
+}
+
+interface CostEstimate {
+  estimatedDurationMinutes: number;
+  estimatedTokens: number;
+  estimates: {
+    whisper: { model: string; cost: number; description: string; needsCompression?: boolean };
+    gpt4_summary: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
+    gpt4o_mini_summary: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
+    gpt35_summary: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
+    gpt35_analysis: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
+  };
+  needsCompression?: boolean;
+  totalCost: number;
+  totalCostGpt4oMini: number;
+  totalCostGpt35: number;
+  breakdown: {
+    whisper: number;
+    gpt4_summary: number;
+    gpt4o_mini_summary: number;
+    gpt35_summary: number;
+    analysis: number;
+  };
+}
+
+interface ProcessingProgress {
+  isProcessing: boolean;
+  currentStep: string;
+  progress: number;
+  startTime: number | null;
+  estimatedTime: number | null;
+  fileName: string;
+}
+
+function App() {
+  const [showLanding, setShowLanding] = useState(true);
+  const [file, setFile] = useState<File | null>(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [result, setResult] = useState<SummaryResult | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [costs, setCosts] = useState<CostData | null>(null);
+  const [showCosts, setShowCosts] = useState(false);
+  const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null);
+  const [showEstimate, setShowEstimate] = useState(false);
+  const [selectedModel, setSelectedModel] = useState<'gpt-4o' | 'gpt-4o-mini'>('gpt-4o');
+  const [processingProgress, setProcessingProgress] = useState<ProcessingProgress>({
+    isProcessing: false,
+    currentStep: '',
+    progress: 0,
+    startTime: null,
+    estimatedTime: null,
+    fileName: ''
+  });
+  
+  // Konfiguracja API
+  const API_BASE_URL = 'http://localhost:5001';
+
+  const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFile = event.target.files?.[0];
+    if (selectedFile) {
+      setFile(selectedFile);
+      setResult(null);
+    }
+  };
+
+  const handleSubmit = async () => {
+    if (!file) return;
+
+    setIsProcessing(true);
+    setProgress(0);
+    setError(null);
+    
+    // Inicjalizuj postęp
+    setProcessingProgress({
+      isProcessing: true,
+      currentStep: 'Rozpoczynam przetwarzanie...',
+      progress: 0,
+      startTime: Date.now(),
+      estimatedTime: null,
+      fileName: file.name
+    });
+
+    // Poczekaj chwilę, żeby frontend zaktualizował się
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    try {
+      // Tworzenie FormData dla upload pliku
+      const formData = new FormData();
+      formData.append('file', file);
+
+      // Symulacja postępu podczas upload
+      setProgress(10);
+
+      // Wysyłanie pliku do API
+      const endpoint = selectedModel === 'gpt-4o-mini' ? '/api/process-mini' : '/api/process';
+      const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.error || 'Błąd podczas przetwarzania pliku');
+      }
+
+      setProgress(100);
+      const result = await response.json();
+      setResult(result);
+      
+      // Odśwież koszty po przetwarzaniu
+      await fetchCosts();
+
+    } catch (error) {
+      console.error('Błąd podczas przetwarzania:', error);
+      setError(error instanceof Error ? error.message : 'Nieznany błąd');
+    } finally {
+      setIsProcessing(false);
+      setProgress(0);
+      setProcessingProgress({
+        isProcessing: false,
+        currentStep: '',
+        progress: 0,
+        startTime: null,
+        estimatedTime: null,
+        fileName: ''
+      });
+    }
+  };
+
+  const copyToClipboard = (text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const downloadText = (text: string, filename: string) => {
+    const blob = new Blob([text], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  // Funkcje do zarządzania kosztami
+  const fetchCosts = async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/costs`);
+      if (response.ok) {
+        const data = await response.json();
+        setCosts(data.costs);
+      }
+    } catch (error) {
+      console.error('Błąd podczas pobierania kosztów:', error);
+    }
+  };
+
+  const resetCosts = async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/costs/reset`, {
+        method: 'POST'
+      });
+      if (response.ok) {
+        const data = await response.json();
+        setCosts(data.costs);
+        console.log('💰 Koszty zostały zresetowane');
+      }
+    } catch (error) {
+      console.error('Błąd podczas resetowania kosztów:', error);
+    }
+  };
+
+  const fetchProgress = async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/progress`);
+      if (response.ok) {
+        const data = await response.json();
+        console.log('📊 Otrzymano postęp:', data.progress);
+        setProcessingProgress(data.progress);
+      }
+    } catch (error) {
+      console.error('Błąd pobierania postępu:', error);
+    }
+  };
+
+  // Pobierz koszty przy załadowaniu komponentu
+  useEffect(() => {
+    fetchCosts();
+  }, []);
+
+  // Śledź postęp przetwarzania
+  useEffect(() => {
+    let interval: NodeJS.Timeout;
+    
+    if (processingProgress.isProcessing) {
+      console.log('🔄 Uruchamiam śledzenie postępu...');
+      interval = setInterval(fetchProgress, 1000); // Sprawdzaj co sekundę
+    }
+    
+    return () => {
+      if (interval) {
+        console.log('🛑 Zatrzymuję śledzenie postępu...');
+        clearInterval(interval);
+      }
+    };
+  }, [processingProgress.isProcessing]);
+
+  // Funkcja do szacowania kosztów
+  const estimateCosts = async (fileSize: number, duration?: number, isVideo?: boolean) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/costs/estimate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          fileSize,
+          duration,
+          isVideo
+        })
+      });
+      
+      if (response.ok) {
+        const data = await response.json();
+        setCostEstimate(data.estimate);
+        setShowEstimate(true);
+      }
+    } catch (error) {
+      console.error('Błąd podczas szacowania kosztów:', error);
+    }
+  };
+
+  if (showLanding) {
+    return <LandingPage onStartApp={() => setShowLanding(false)} />;
+  }
+
+  return (
+    <div className="App">
+      <div className="container">
+        <header className="header">
+          <button 
+            onClick={() => setShowLanding(true)} 
+            className="back-to-landing"
+            title="Powrót do strony głównej"
+          >
+            ← Strona główna
+          </button>
+          <h1>
+            <Mic className="header-icon" />
+            Gen Podsum AI
+          </h1>
+          <p>Generator podsumowań audio-wideo</p>
+        </header>
+
+        {/* Komponent kosztów */}
+        <div className="costs-widget">
+          <div className="costs-header" onClick={() => setShowCosts(!showCosts)}>
+            <DollarSign className="costs-icon" />
+            <span>Koszty API: ${costs?.totalCost?.toFixed(6) || '0.000000'}</span>
+            <span className="costs-toggle">{showCosts ? '▼' : '▶'}</span>
+          </div>
+          
+          {showCosts && costs && (
+            <div className="costs-details">
+              <div className="costs-stats">
+                <div className="cost-stat">
+                  <strong>Łączny koszt:</strong> ${costs?.totalCost?.toFixed(6) || '0.000000'}
+                </div>
+                <div className="cost-stat">
+                  <strong>Tokeny:</strong> {costs?.totalTokens?.toLocaleString() || '0'}
+                </div>
+                <div className="cost-stat">
+                  <strong>Zapytania:</strong> {costs?.requests || 0}
+                </div>
+                <div className="cost-stat">
+                  <strong>Ostatni reset:</strong> {costs?.lastReset ? new Date(costs.lastReset).toLocaleString('pl-PL') : 'Brak'}
+                </div>
+              </div>
+              
+              <div className="costs-actions">
+                <button className="btn action-btn" onClick={fetchCosts}>
+                  <RefreshCw />
+                  Odśwież
+                </button>
+                <button className="btn action-btn danger" onClick={resetCosts}>
+                  <RefreshCw />
+                  Resetuj
+                </button>
+              </div>
+              
+                              {costs?.history?.length > 0 && (
+                <div className="costs-history">
+                  <h4>Historia kosztów:</h4>
+                  <div className="history-list">
+                    {costs?.history?.slice(-10).reverse().map((entry, index) => (
+                      <div key={index} className="history-item">
+                        <div className="history-time">
+                          {new Date(entry.timestamp).toLocaleTimeString('pl-PL')}
+                        </div>
+                        <div className="history-model">{entry.model}</div>
+                        <div className="history-description">{entry.description}</div>
+                        <div className="history-cost">${entry.cost?.toFixed(6) || '0.000000'}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Komponent szacowania kosztów */}
+        <div className="estimate-widget">
+          <div className="estimate-header" onClick={() => setShowEstimate(!showEstimate)}>
+            <Calculator className="estimate-icon" />
+            <span>Szacowanie kosztów</span>
+            <span className="estimate-toggle">{showEstimate ? '▼' : '▶'}</span>
+          </div>
+          
+          {showEstimate && (
+            <div className="estimate-details">
+              <div className="estimate-input">
+                <h4>Szacuj koszty przed przetwarzaniem:</h4>
+                <div className="input-group">
+                  <label>Rozmiar pliku (MB):</label>
+                  <input 
+                    type="number" 
+                    id="file-size-input"
+                    placeholder="np. 50"
+                    min="0.1"
+                    step="0.1"
+                  />
+                </div>
+                <div className="input-group">
+                  <label>Długość (minuty) - opcjonalne:</label>
+                  <input 
+                    type="number" 
+                    id="duration-input"
+                    placeholder="np. 10"
+                    min="0.1"
+                    step="0.1"
+                  />
+                </div>
+                <div className="input-group">
+                  <label>
+                    <input type="checkbox" id="is-video-input" />
+                    To plik wideo
+                  </label>
+                </div>
+                <button 
+                  className="btn action-btn"
+                  onClick={() => {
+                    const fileSize = parseFloat((document.getElementById('file-size-input') as HTMLInputElement)?.value || '0');
+                    const duration = parseFloat((document.getElementById('duration-input') as HTMLInputElement)?.value || '0');
+                    const isVideo = (document.getElementById('is-video-input') as HTMLInputElement)?.checked || false;
+                    
+                    if (fileSize > 0) {
+                      estimateCosts(fileSize * 1024 * 1024, duration || undefined, isVideo);
+                    }
+                  }}
+                >
+                  <Calculator />
+                  Szacuj koszty
+                </button>
+              </div>
+              
+              {costEstimate && (
+                <div className="estimate-results">
+                  <h4>Szacowane koszty:</h4>
+                  <div className="estimate-summary">
+                    <div className="estimate-stat">
+                      <strong>Szacowana długość:</strong> {costEstimate?.estimatedDurationMinutes || 0} min
+                    </div>
+                    <div className="estimate-stat">
+                      <strong>Szacowane tokeny:</strong> {costEstimate?.estimatedTokens?.toLocaleString() || '0'}
+                    </div>
+                    <div className="estimate-stat">
+                      <strong>Koszt z GPT-4:</strong> ${costEstimate?.totalCost?.toFixed(6) || '0.000000'}
+                    </div>
+                    <div className="estimate-stat">
+                      <strong>Koszt z GPT-4o-mini:</strong> ${costEstimate?.totalCostGpt4oMini?.toFixed(6) || '0.000000'}
+                    </div>
+                    <div className="estimate-stat">
+                      <strong>Koszt z GPT-3.5:</strong> ${costEstimate?.totalCostGpt35?.toFixed(6) || '0.000000'}
+                    </div>
+                  </div>
+                  
+                  <div className="estimate-breakdown">
+                    <h5>Szczegółowy podział:</h5>
+                    <div className="breakdown-item">
+                      <span>
+                        🎤 Transkrypcja (Whisper)
+                        {costEstimate?.needsCompression && <span className="compression-warning"> ⚠️ (wymaga kompresji)</span>}
+                      </span>
+                      <span>${costEstimate?.breakdown?.whisper?.toFixed(6) || '0.000000'}</span>
+                    </div>
+                    <div className="breakdown-item">
+                      <span>📝 Streszczenie (GPT-4):</span>
+                      <span>${costEstimate?.breakdown?.gpt4_summary?.toFixed(6) || '0.000000'}</span>
+                    </div>
+                    <div className="breakdown-item">
+                      <span>📝 Streszczenie (GPT-4o-mini):</span>
+                      <span>${costEstimate?.breakdown?.gpt4o_mini_summary?.toFixed(6) || '0.000000'}</span>
+                    </div>
+                    <div className="breakdown-item">
+                      <span>📝 Streszczenie (GPT-3.5):</span>
+                      <span>${costEstimate?.breakdown?.gpt35_summary?.toFixed(6) || '0.000000'}</span>
+                    </div>
+                    <div className="breakdown-item">
+                      <span>🔍 Analiza (sentyment + pytania):</span>
+                      <span>${costEstimate?.breakdown?.analysis?.toFixed(6) || '0.000000'}</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="card">
+          <h2>V3 - Advanced AI Analysis</h2>
+          <p>Upload pliku audio/wideo i otrzymaj pełną analizę: transkrypcję, streszczenie, sentyment, pytania i więcej!</p>
+          
+          <div className="supported-formats">
+            <h4>Obsługiwane formaty:</h4>
+            <div className="format-list">
+              <div className="format-category">
+                <strong>Audio:</strong> MP3, WAV, FLAC, AAC, OGG, M4A, WMA
+              </div>
+              <div className="format-category">
+                <strong>Wideo:</strong> MP4, MKV, AVI, MOV, WMV, FLV, WebM, M4V, 3GP, OGV, TS, MTS, M2TS
+              </div>
+            </div>
+          </div>
+          
+          <div className="upload-area">
+            <input
+              type="file"
+              accept="audio/*,video/*,.mkv,.avi,.mov,.wmv,.flv,.webm,.m4v,.3gp,.ogv,.ts,.mts,.m2ts"
+              onChange={handleFileChange}
+              className="file-input"
+              id="file-input"
+            />
+            <label htmlFor="file-input" className="upload-label">
+              <Upload className="upload-icon" />
+              <span>
+                {file ? file.name : 'Wybierz plik audio/wideo (MP3, MP4, MKV, AVI, MOV, WMV, FLV, WebM, M4V, 3GP, OGV, TS, MTS, M2TS)'}
+              </span>
+              {file && (
+                <span className="file-info">
+                  {file.type.includes('audio') ? <FileAudio /> : <FileVideo />}
+                  {(file.size / 1024 / 1024).toFixed(2)} MB
+                </span>
+              )}
+            </label>
+          </div>
+
+          <div className="model-selection">
+            <h4>Wybierz model AI:</h4>
+            <div className="model-options">
+              <label className="model-option">
+                <input
+                  type="radio"
+                  name="model"
+                  value="gpt-4o"
+                  checked={selectedModel === 'gpt-4o'}
+                  onChange={(e) => setSelectedModel(e.target.value as 'gpt-4o' | 'gpt-4o-mini')}
+                />
+                <div className="model-info">
+                  <strong>GPT-4o</strong>
+                  <span className="model-description">Najwyższa jakość, wyższy koszt</span>
+                </div>
+              </label>
+              <label className="model-option">
+                <input
+                  type="radio"
+                  name="model"
+                  value="gpt-4o-mini"
+                  checked={selectedModel === 'gpt-4o-mini'}
+                  onChange={(e) => setSelectedModel(e.target.value as 'gpt-4o' | 'gpt-4o-mini')}
+                />
+                <div className="model-info">
+                  <strong>GPT-4o-mini</strong>
+                  <span className="model-description">Szybki i ekonomiczny</span>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <button
+            className="btn submit-btn"
+            onClick={handleSubmit}
+            disabled={!file || isProcessing}
+          >
+            {isProcessing ? 'Przetwarzanie...' : 'Generuj podsumowanie'}
+          </button>
+
+          {isProcessing && (
+            <div className="progress-container">
+              <div className="progress">
+                <div 
+                  className="progress-bar" 
+                  style={{ width: `${processingProgress.progress}%` }}
+                ></div>
+              </div>
+              <div className="progress-details">
+                <p className="progress-text">
+                  {processingProgress.progress}% - {processingProgress.currentStep}
+                </p>
+                {processingProgress.startTime && (
+                  <div className="progress-stats">
+                    <span className="progress-time">
+                      ⏱️ Czas: {Math.round((Date.now() - processingProgress.startTime) / 1000)}s
+                    </span>
+                    {processingProgress.fileName && (
+                      <span className="progress-file">
+                        📁 {processingProgress.fileName}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="error-message">
+              <p>❌ {error}</p>
+            </div>
+          )}
+        </div>
+
+        {result && (
+          <>
+            <div className="card">
+              <h3>Transkrypcja</h3>
+              <div className="result-content">
+                <p>{result.transcription}</p>
+                <div className="action-buttons">
+                  <button
+                    className="btn action-btn"
+                    onClick={() => copyToClipboard(result.transcription)}
+                  >
+                    {copied ? <Check /> : <Copy />}
+                    {copied ? 'Skopiowano!' : 'Kopiuj'}
+                  </button>
+                  <button
+                    className="btn action-btn"
+                    onClick={() => downloadText(result.transcription, 'transkrypcja.txt')}
+                  >
+                    <Download />
+                    Pobierz
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <h3>Streszczenie</h3>
+              <div className="result-content">
+                <p>{result.summary}</p>
+                <div className="action-buttons">
+                  <button
+                    className="btn action-btn"
+                    onClick={() => copyToClipboard(result.summary)}
+                  >
+                    {copied ? <Check /> : <Copy />}
+                    {copied ? 'Skopiowano!' : 'Kopiuj'}
+                  </button>
+                  <button
+                    className="btn action-btn"
+                    onClick={() => downloadText(result.summary, 'streszczenie.txt')}
+                  >
+                    <Download />
+                    Pobierz
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <h3>Najważniejsze punkty</h3>
+              <div className="result-content">
+                <ul className="key-points">
+                  {result.keyPoints.map((point, index) => (
+                    <li key={index}>{point}</li>
+                  ))}
+                </ul>
+                <div className="action-buttons">
+                  <button
+                    className="btn action-btn"
+                    onClick={() => copyToClipboard(result.keyPoints.join('\n'))}
+                  >
+                    {copied ? <Check /> : <Copy />}
+                    {copied ? 'Skopiowano!' : 'Kopiuj'}
+                  </button>
+                  <button
+                    className="btn action-btn"
+                    onClick={() => downloadText(result.keyPoints.join('\n'), 'kluczowe_punkty.txt')}
+                  >
+                    <Download />
+                    Pobierz
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <h3>Analiza sentymentu</h3>
+              <div className="result-content">
+                <div className="sentiment-analysis">
+                  <div className="sentiment-item">
+                    <strong>Sentyment:</strong> 
+                    <span className={`sentiment-${result.sentiment.sentiment}`}>
+                      {result.sentiment.sentiment}
+                    </span>
+                  </div>
+                  <div className="sentiment-item">
+                    <strong>Intensywność:</strong> 
+                    <div className="intensity-bar">
+                      <div 
+                        className="intensity-fill" 
+                        style={{ width: `${result.sentiment.intensity * 10}%` }}
+                      ></div>
+                    </div>
+                    <span>{result.sentiment.intensity}/10</span>
+                  </div>
+                  <div className="sentiment-item">
+                    <strong>Uzasadnienie:</strong> 
+                    <p>{result.sentiment.reason}</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <h3>Pytania do treści</h3>
+              <div className="result-content">
+                <ul className="questions-list">
+                  {result.questions.map((question, index) => (
+                    <li key={index}>{question}</li>
+                  ))}
+                </ul>
+                <div className="action-buttons">
+                  <button
+                    className="btn action-btn"
+                    onClick={() => copyToClipboard(result.questions.join('\n'))}
+                  >
+                    {copied ? <Check /> : <Copy />}
+                    {copied ? 'Skopiowano!' : 'Kopiuj'}
+                  </button>
+                  <button
+                    className="btn action-btn"
+                    onClick={() => downloadText(result.questions.join('\n'), 'pytania.txt')}
+                  >
+                    <Download />
+                    Pobierz
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default App; 
