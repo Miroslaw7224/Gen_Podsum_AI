@@ -27,13 +27,13 @@ if not exist "server" (
 
 echo ✅ Katalog server znaleziony
 
-REM Sprawdź czy plik .env istnieje w server
-if not exist "server\.env" (
-    echo ⚠️  Plik .env nie istnieje w katalogu server
+REM Sprawdź czy plik .env istnieje w katalogu głównym
+if not exist ".env" (
+    echo ⚠️  Plik .env nie istnieje w katalogu głównym
     echo 📝 Tworzę przykładowy plik .env...
-    copy "server\env.example" "server\.env"
+    copy ".env.example" ".env"
     echo.
-    echo 🔑 Pamiętaj, aby dodać swój OpenAI API Key do pliku server\.env
+    echo 🔑 Pamiętaj, aby dodać swój OpenAI API Key do pliku .env
     echo.
 )
 
@@ -81,9 +81,9 @@ echo.
 echo ✅ Aplikacja V2 uruchomiona!
 echo.
 echo 📍 Frontend: http://localhost:3000
-echo 📍 Backend:  http://localhost:5000
-echo 📍 Status:   http://localhost:5000/api/health
+echo 📍 Backend:  http://localhost:5001
+echo 📍 Status:   http://localhost:5001/api/health
 echo.
-echo 🔑 Pamiętaj o dodaniu OpenAI API Key do server\.env
+echo 🔑 Pamiętaj o dodaniu OpenAI API Key do .env
 echo.
 pause 
