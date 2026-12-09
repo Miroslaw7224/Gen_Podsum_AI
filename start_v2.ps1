@@ -31,22 +31,22 @@ if (-not (Test-Path "server")) {
 
 Write-Host "✅ Katalog server znaleziony" -ForegroundColor Green
 
-# Sprawdź czy plik .env istnieje w server
-if (-not (Test-Path "server\.env")) {
-    Write-Host "⚠️  Plik .env nie istnieje w katalogu server" -ForegroundColor Yellow
+# Sprawdź czy plik .env istnieje w katalogu głównym
+if (-not (Test-Path ".env")) {
+    Write-Host "⚠️  Plik .env nie istnieje w katalogu głównym" -ForegroundColor Yellow
     Write-Host "📝 Tworzę przykładowy plik .env..." -ForegroundColor Cyan
     
-    if (Test-Path "server\env.example") {
-        Copy-Item "server\env.example" "server\.env"
+    if (Test-Path ".env.example") {
+        Copy-Item ".env.example" ".env"
         Write-Host "✅ Plik .env utworzony" -ForegroundColor Green
     } else {
-        Write-Host "❌ Plik env.example nie istnieje!" -ForegroundColor Red
+        Write-Host "❌ Plik .env.example nie istnieje!" -ForegroundColor Red
         Read-Host "Naciśnij Enter aby zakończyć"
         exit 1
     }
     
     Write-Host ""
-    Write-Host "🔑 Pamiętaj, aby dodać swój OpenAI API Key do pliku server\.env" -ForegroundColor Yellow
+    Write-Host "🔑 Pamiętaj, aby dodać swój OpenAI API Key do pliku .env" -ForegroundColor Yellow
     Write-Host ""
 }
 
@@ -95,9 +95,9 @@ Write-Host ""
 Write-Host "✅ Aplikacja V2 uruchomiona!" -ForegroundColor Green
 Write-Host ""
 Write-Host "📍 Frontend: http://localhost:3000" -ForegroundColor Cyan
-Write-Host "📍 Backend:  http://localhost:5000" -ForegroundColor Cyan
-Write-Host "📍 Status:   http://localhost:5000/api/health" -ForegroundColor Cyan
+Write-Host "📍 Backend:  http://localhost:5001" -ForegroundColor Cyan
+Write-Host "📍 Status:   http://localhost:5001/api/health" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "🔑 Pamiętaj o dodaniu OpenAI API Key do server\.env" -ForegroundColor Yellow
+Write-Host "🔑 Pamiętaj o dodaniu OpenAI API Key do .env" -ForegroundColor Yellow
 Write-Host ""
 Read-Host "Naciśnij Enter aby zakończyć" 
