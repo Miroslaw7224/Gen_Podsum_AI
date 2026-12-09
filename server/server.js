@@ -6,9 +6,12 @@ const fs = require('fs-extra');
 const OpenAI = require('openai');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegPath = require('ffmpeg-static');
+const ffprobePath = require('ffprobe-static').path;
+const { YouTubeError, normalizeYouTubeUrl, getVideoInfo, downloadAudio } = require('./youtube');
 
-// Konfiguracja ffmpeg
+// Konfiguracja ffmpeg + ffprobe (ffprobe potrzebny do odczytu długości audio i dzielenia na części)
 ffmpeg.setFfmpegPath(ffmpegPath);
+ffmpeg.setFfprobePath(ffprobePath);
 
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 
@@ -51,20 +54,43 @@ let processingProgress = {
   fileName: ''
 };
 
-// Funkcja do obliczania kosztów API
+// Modele OpenAI (można nadpisać w .env)
+const MODELS = {
+  transcribe: process.env.OPENAI_TRANSCRIBE_MODEL || 'gpt-transcribe',
+  quality: process.env.OPENAI_QUALITY_MODEL || 'gpt-6.1-terra', // streszczenie w trybie "jakość"
+  economy: process.env.OPENAI_ECONOMY_MODEL || 'gpt-6-luna'     // streszczenie ekonomiczne + analizy + tłumaczenie
+};
+
+// Cennik OpenAI (Standard), USD za 1M tokenów; transkrypcja w USD za minutę.
+// Źródło: https://developers.openai.com/api/docs/pricing (stan na 2026-11)
+const TOKEN_PRICING = {
+  'gpt-6-luna': { input: 0.10, output: 0.50 },
+  'gpt-6.1-terra': { input: 1.00, output: 5.00 },
+  'gpt-6.1-sol': { input: 2.00, output: 10.00 },
+  'gpt-5-mini': { input: 0.25, output: 2.00 },
+  'gpt-5-nano': { input: 0.05, output: 0.40 },
+  'gpt-4o': { input: 2.50, output: 10.00 },
+  'gpt-4o-mini': { input: 0.15, output: 0.60 }
+};
+const TRANSCRIBE_PRICING_PER_MIN = {
+  'gpt-transcribe': 0.0045,
+  'gpt-4o-mini-transcribe': 0.003,
+  'gpt-4o-transcribe': 0.006,
+  'whisper-1': 0.006
+};
+
+// Parametry wspólne dla modeli rozumujących (gpt-5+/gpt-6): nie przyjmują max_tokens ani temperature != 1
+const REASONING_EFFORT = 'low';
+
+// Funkcja do obliczania kosztów API (tokeny)
 function calculateCost(model, inputTokens, outputTokens = 0) {
-  const costs = {
-    'gpt-4o': { input: 0.01, output: 0.03 }, // $10 per 1M input, $30 per 1M output
-    'gpt-4o-mini': { input: 0.0006, output: 0.0024 }, // $0.60 per 1M input, $2.40 per 1M output
-    'gpt-3.5-turbo': { input: 0.0005, output: 0.0015 }, // $0.50 per 1M input, $1.50 per 1M output
-    'whisper-1': { input: 0.006 } // $0.006 per minute
-  };
-  
-  const modelCost = costs[model] || costs['gpt-3.5-turbo'];
-  const inputCost = (inputTokens / 1000000) * modelCost.input;
-  const outputRate = modelCost.output != null ? modelCost.output : 0;
-  const outputCost = (outputTokens / 1000000) * outputRate;
-  
+  const modelCost = TOKEN_PRICING[model];
+  if (!modelCost) {
+    console.warn(`⚠️ Brak cennika dla modelu ${model} — koszt liczony jako 0`);
+  }
+  const inputCost = modelCost ? (inputTokens / 1000000) * modelCost.input : 0;
+  const outputCost = modelCost ? (outputTokens / 1000000) * modelCost.output : 0;
+
   return {
     inputCost,
     outputCost,
@@ -128,77 +154,110 @@ function addCost(model, inputTokens, outputTokens = 0, description = '') {
   return cost;
 }
 
+// Koszt transkrypcji (rozliczanej za minutę audio)
+function addTranscriptionCost(model, minutes, description = 'Transkrypcja audio') {
+  const rate = TRANSCRIBE_PRICING_PER_MIN[model] || 0;
+  const cost = minutes * rate;
+  costMemory.totalCost += cost;
+  costMemory.requests += 1;
+  costMemory.history.push({
+    timestamp: new Date().toISOString(),
+    model,
+    inputTokens: 0,
+    outputTokens: 0,
+    minutes: Math.round(minutes * 100) / 100,
+    cost,
+    description
+  });
+  if (costMemory.history.length > 100) {
+    costMemory.history = costMemory.history.slice(-100);
+  }
+  console.log(`💰 Koszt API: $${cost.toFixed(6)} (${model}, ${minutes.toFixed(1)} min)`);
+  return cost;
+}
+
+// Długość pliku audio w minutach (ffprobe); null gdy nie da się odczytać
+function getAudioDurationMinutes(filePath) {
+  return new Promise((resolve) => {
+    ffmpeg.ffprobe(filePath, (err, metadata) => {
+      if (err || !metadata?.format?.duration) {
+        console.warn('⚠️ Nie udało się odczytać długości audio:', err?.message || 'brak danych');
+        resolve(null);
+        return;
+      }
+      resolve(metadata.format.duration / 60);
+    });
+  });
+}
+
 // Funkcja do szacowania kosztów przed przetwarzaniem
 function estimateCosts(fileSize, duration, isVideo = false) {
   // Szacowanie długości audio na podstawie rozmiaru pliku
-  // Przybliżenie: 1MB ≈ 1 minuta audio (MP3, 128kbps)
+  // Przybliżenie: 1MB ≈ 1 minuta audio (MP3, 128kbps); dla wideo to bardzo zgrubne oszacowanie
   const estimatedDurationMinutes = duration || (fileSize / (1024 * 1024));
-  
-  // Sprawdź czy plik może wymagać kompresji dla Whisper (limit 25MB)
+
+  // Sprawdź czy plik może wymagać kompresji (limit API transkrypcji 25MB)
   const fileSizeMB = fileSize / (1024 * 1024);
   const needsCompression = fileSizeMB > 24;
-  
-  // Szacowanie tokenów na podstawie długości
-  // Przybliżenie: 1 minuta audio ≈ 200 tokenów (realistyczne)
-  const estimatedTokens = Math.round(estimatedDurationMinutes * 200);
-  
-  // Koszty dla różnych modeli
+
+  // Przybliżenie: 1 minuta mowy po polsku ≈ 300 tokenów transkrypcji
+  const estimatedTokens = Math.round(estimatedDurationMinutes * 300);
+  const summaryOutputTokens = 1000;
+  const analysisOutputTokens = 3 * 600; // kluczowe punkty + sentyment + pytania
+
+  const transcriptionCost = estimatedDurationMinutes * (TRANSCRIBE_PRICING_PER_MIN[MODELS.transcribe] || 0);
+  const qualitySummaryCost = calculateCost(MODELS.quality, estimatedTokens, summaryOutputTokens).totalCost;
+  const economySummaryCost = calculateCost(MODELS.economy, estimatedTokens, summaryOutputTokens).totalCost;
+  // 3 analizy, każda na pełnej transkrypcji, zawsze modelem ekonomicznym
+  const analysisCost = calculateCost(MODELS.economy, estimatedTokens * 3, analysisOutputTokens).totalCost;
+
   const estimates = {
-    whisper: {
-      model: 'whisper-1',
-      cost: estimatedDurationMinutes * 0.006, // $0.006 per minute
+    transcription: {
+      model: MODELS.transcribe,
+      cost: transcriptionCost,
       description: needsCompression ? 'Transkrypcja audio (z kompresją)' : 'Transkrypcja audio',
-      needsCompression: needsCompression
+      needsCompression
     },
-    gpt4_summary: {
-      model: 'gpt-4o',
+    quality_summary: {
+      model: MODELS.quality,
       inputTokens: estimatedTokens,
-      outputTokens: Math.round(estimatedTokens * 0.3), // Streszczenie ~30% oryginału
-      cost: calculateCost('gpt-4o', estimatedTokens, Math.round(estimatedTokens * 0.3)).totalCost,
-      description: 'Generowanie streszczenia (GPT-4)'
+      outputTokens: summaryOutputTokens,
+      cost: qualitySummaryCost,
+      description: `Streszczenie (${MODELS.quality})`
     },
-    gpt4o_mini_summary: {
-      model: 'gpt-4o-mini',
+    economy_summary: {
+      model: MODELS.economy,
       inputTokens: estimatedTokens,
-      outputTokens: Math.round(estimatedTokens * 0.3),
-      cost: calculateCost('gpt-4o-mini', estimatedTokens, Math.round(estimatedTokens * 0.3)).totalCost,
-      description: 'Generowanie streszczenia (GPT-4o-mini)'
+      outputTokens: summaryOutputTokens,
+      cost: economySummaryCost,
+      description: `Streszczenie (${MODELS.economy})`
     },
-    gpt35_summary: {
-      model: 'gpt-3.5-turbo',
-      inputTokens: estimatedTokens,
-      outputTokens: Math.round(estimatedTokens * 0.3),
-      cost: calculateCost('gpt-3.5-turbo', estimatedTokens, Math.round(estimatedTokens * 0.3)).totalCost,
-      description: 'Generowanie streszczenia (GPT-3.5)'
-    },
-    gpt35_analysis: {
-      model: 'gpt-3.5-turbo',
-      inputTokens: estimatedTokens,
-      outputTokens: Math.round(estimatedTokens * 0.1), // Krótkie analizy
-      cost: calculateCost('gpt-3.5-turbo', estimatedTokens, Math.round(estimatedTokens * 0.1)).totalCost,
-      description: 'Analiza sentymentu + pytania + kluczowe punkty'
+    analysis: {
+      model: MODELS.economy,
+      inputTokens: estimatedTokens * 3,
+      outputTokens: analysisOutputTokens,
+      cost: analysisCost,
+      description: 'Kluczowe punkty + sentyment + pytania'
     }
   };
-  
-  // Oblicz łączny koszt
-  const totalCost = estimates.whisper.cost + estimates.gpt4_summary.cost + estimates.gpt35_analysis.cost;
-  const totalCostGpt4oMini = estimates.whisper.cost + estimates.gpt4o_mini_summary.cost + estimates.gpt35_analysis.cost;
-  const totalCostGpt35 = estimates.whisper.cost + estimates.gpt35_summary.cost + estimates.gpt35_analysis.cost;
-  
+
+  const round = (v) => Math.round(v * 1000000) / 1000000;
+  const totalCostQuality = transcriptionCost + qualitySummaryCost + analysisCost;
+  const totalCostEconomy = transcriptionCost + economySummaryCost + analysisCost;
+
   return {
     estimatedDurationMinutes: Math.round(estimatedDurationMinutes * 10) / 10,
     estimatedTokens,
+    models: MODELS,
     estimates,
     needsCompression,
-    totalCost: Math.round(totalCost * 1000000) / 1000000,
-    totalCostGpt4oMini: Math.round(totalCostGpt4oMini * 1000000) / 1000000,
-    totalCostGpt35: Math.round(totalCostGpt35 * 1000000) / 1000000,
+    totalCostQuality: round(totalCostQuality),
+    totalCostEconomy: round(totalCostEconomy),
     breakdown: {
-      whisper: estimates.whisper.cost,
-      gpt4_summary: estimates.gpt4_summary.cost,
-      gpt4o_mini_summary: estimates.gpt4o_mini_summary.cost,
-      gpt35_summary: estimates.gpt35_summary.cost,
-      analysis: estimates.gpt35_analysis.cost
+      transcription: transcriptionCost,
+      quality_summary: qualitySummaryCost,
+      economy_summary: economySummaryCost,
+      analysis: analysisCost
     }
   };
 }
@@ -265,7 +324,7 @@ async function convertToAudio(inputPath, outputPath) {
   });
 }
 
-// Funkcja do kompresji audio dla Whisper API (limit 25MB)
+// Funkcja do kompresji audio dla API transkrypcji (limit 25MB)
 async function compressAudioForWhisper(inputPath) {
   return new Promise((resolve, reject) => {
     // Tworzymy unikalną nazwę pliku z timestamp
@@ -274,7 +333,7 @@ async function compressAudioForWhisper(inputPath) {
     const inputName = path.basename(inputPath, inputExt);
     const outputPath = path.join(path.dirname(inputPath), `${inputName}_compressed_${timestamp}.mp3`);
     
-    console.log('🔧 Kompresuję audio dla Whisper...');
+    console.log('🔧 Kompresuję audio do transkrypcji...');
     
     ffmpeg(inputPath)
       .toFormat('mp3') // Używamy MP3 zamiast WAV
@@ -398,8 +457,8 @@ async function splitAudioIntoChunks(inputPath, chunkDurationMinutes = 20) {
   });
 }
 
-// Funkcja do transkrypcji audio przez Whisper API z retry i chunking
-async function transcribeAudio(audioPath, retryCount = 0) {
+// Funkcja do transkrypcji audio (MODELS.transcribe) z retry i chunking
+async function transcribeAudio(audioPath, language, retryCount = 0) {
   const maxRetries = 3;
   let finalAudioPath = audioPath; // Zdefiniuj zmienną na początku funkcji
   
@@ -412,7 +471,7 @@ async function transcribeAudio(audioPath, retryCount = 0) {
     
     // Jeśli plik jest większy niż 24MB, skompresuj go
     if (fileSizeMB > 24) {
-      console.log(`📁 Plik audio (${fileSizeMB.toFixed(2)}MB) przekracza limit Whisper (25MB), kompresuję...`);
+      console.log(`📁 Plik audio (${fileSizeMB.toFixed(2)}MB) przekracza limit API transkrypcji (25MB), kompresuję...`);
       finalAudioPath = await compressAudioForWhisper(audioPath);
     }
     
@@ -448,7 +507,7 @@ async function transcribeAudio(audioPath, retryCount = 0) {
         const transcriptions = [];
         for (let i = 0; i < chunks.length; i++) {
           console.log(`🎤 Transkrybuję część ${i + 1}/${chunks.length}...`);
-          const chunkTranscription = await transcribeAudioChunk(chunks[i]);
+          const chunkTranscription = await transcribeAudioChunk(chunks[i], language);
           transcriptions.push(chunkTranscription);
           
           // Usuń część po transkrypcji
@@ -462,6 +521,7 @@ async function transcribeAudio(audioPath, retryCount = 0) {
           }
           return trans;
         }).join('\n\n');
+        await recordTranscriptionCost(audioPath);
         console.log('✅ Transkrypcja zakończona (z chunking)');
         return fullTranscription;
       }
@@ -474,11 +534,9 @@ async function transcribeAudio(audioPath, retryCount = 0) {
     }
     
     // Normalna transkrypcja (plik mieści się w limicie)
-    const transcription = await transcribeAudioChunk(finalAudioPath);
+    const transcription = await transcribeAudioChunk(finalAudioPath, language);
     
-    // Przybliżony koszt Whisper (na podstawie długości audio)
-    const audioDurationMinutes = (finalStats.size / (1024 * 1024)) * 0.8; // Przybliżenie z kompresją
-    addCost('whisper-1', Math.round(audioDurationMinutes * 1000), 0, 'Transkrypcja audio');
+    await recordTranscriptionCost(audioPath);
     
     // Usuń skompresowany plik jeśli został utworzony
     if (finalAudioPath !== audioPath) {
@@ -500,7 +558,7 @@ async function transcribeAudio(audioPath, retryCount = 0) {
     )) {
       console.log(`🔄 Próbuję ponownie za 5 sekund... (${retryCount + 1}/${maxRetries})`);
       await new Promise(resolve => setTimeout(resolve, 5000)); // Czekaj 5 sekund
-      return transcribeAudio(audioPath, retryCount + 1);
+      return transcribeAudio(audioPath, language, retryCount + 1);
     }
     
     // Jeśli to ostatnia próba lub inny błąd, usuń pliki tymczasowe i rzuć błąd
@@ -516,187 +574,125 @@ async function transcribeAudio(audioPath, retryCount = 0) {
   }
 }
 
+// Zapisuje koszt transkrypcji na podstawie rzeczywistej długości audio (ffprobe)
+async function recordTranscriptionCost(audioPath) {
+  let minutes = await getAudioDurationMinutes(audioPath);
+  if (minutes == null) {
+    // Awaryjnie: ~1MB ≈ 1 min (MP3 128kbps)
+    const stats = await fs.stat(audioPath);
+    minutes = stats.size / (1024 * 1024);
+  }
+  addTranscriptionCost(MODELS.transcribe, minutes);
+}
+
 // Funkcja pomocnicza do transkrypcji pojedynczej części
-async function transcribeAudioChunk(chunkPath) {
+async function transcribeAudioChunk(chunkPath, language) {
   const transcription = await openai.audio.transcriptions.create({
     file: fs.createReadStream(chunkPath),
-    model: "whisper-1",
-    language: "pl", // Polski język
+    model: MODELS.transcribe,
+    language, // język nagrania (analizy zawsze powstają po polsku)
     response_format: "text"
   });
-  
+
   return transcription;
 }
 
-// Funkcja do generowania streszczenia przez GPT
-async function generateSummary(transcription) {
+// Obsługiwane języki nagrania; brak lub inna wartość → polski
+const TRANSCRIBE_LANGUAGES = ['pl', 'en'];
+const resolveLanguage = (value) => (TRANSCRIBE_LANGUAGES.includes(value) ? value : 'pl');
+
+// Wspólne wywołanie modelu czatu (gpt-5+/gpt-6: max_completion_tokens, bez temperature)
+async function chatCompletion({ model, system, user, maxTokens = 2000, description, json = false }) {
+  const completion = await openai.chat.completions.create({
+    model,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user }
+    ],
+    max_completion_tokens: maxTokens,
+    reasoning_effort: REASONING_EFFORT,
+    ...(json ? { response_format: { type: 'json_object' } } : {})
+  });
+
+  addCost(model, completion.usage.prompt_tokens, completion.usage.completion_tokens, description);
+
+  const choice = completion.choices[0];
+  const content = (choice.message.content || '').trim();
+  if (!content) {
+    throw new Error(`Model ${model} zwrócił pustą odpowiedź (finish_reason: ${choice.finish_reason})`);
+  }
+  if (choice.finish_reason === 'length') {
+    console.warn(`⚠️ Odpowiedź ${model} ucięta na limicie ${maxTokens} tokenów (${description})`);
+  }
+  return content;
+}
+
+// Transkrypcje dłuższe niż ~125k tokenów zastępujemy streszczeniem (albo skracamy)
+function contentForAnalysis(transcription, summary, suffix = '') {
+  const estimatedTokens = Math.ceil(transcription.length / 4);
+  if (estimatedTokens <= 125000) {
+    console.log(`📝 Używam pełnej transkrypcji (${estimatedTokens.toLocaleString()} tokenów)`);
+    return transcription;
+  }
+  if (summary) {
+    console.log('📝 Transkrypcja bardzo długa (>125k tokenów), używam streszczenia');
+    return summary;
+  }
+  console.log('⚠️ Transkrypcja bardzo długa, używam pierwszych 500k znaków');
+  return transcription.substring(0, 500000) + suffix;
+}
+
+// Funkcja do generowania streszczenia (model zależny od wybranego trybu)
+async function generateSummary(transcription, model) {
   try {
-    console.log('📝 Generuję streszczenie...');
-    
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o",
-      messages: [
-        {
-          role: "system",
-          content: "Jesteś ekspertem w analizie i streszczaniu treści. Twoim zadaniem jest stworzenie zwięzłego, ale kompletnego streszczenia transkrypcji audio/wideo. Streszczenie powinno zawierać najważniejsze informacje i być napisane w języku polskim."
-        },
-        {
-          role: "user",
-          content: `Przeanalizuj poniższą transkrypcję i stwórz zwięzłe streszczenie:\n\n${transcription}`
-        }
-      ],
-      max_tokens: 500,
-      temperature: 0.7
+    console.log(`📝 Generuję streszczenie (${model})...`);
+    const summary = await chatCompletion({
+      model,
+      system: "Jesteś ekspertem w analizie i streszczaniu treści. Twoim zadaniem jest stworzenie zwięzłego, ale kompletnego streszczenia transkrypcji audio/wideo. Streszczenie powinno zawierać najważniejsze informacje i być napisane w języku polskim.",
+      user: `Przeanalizuj poniższą transkrypcję i stwórz zwięzłe streszczenie:\n\n${transcription}`,
+      maxTokens: 3000,
+      description: `Generowanie streszczenia (${model})`
     });
-    
-    // Śledzenie kosztów
-    const inputTokens = completion.usage.prompt_tokens;
-    const outputTokens = completion.usage.completion_tokens;
-    addCost('gpt-4o', inputTokens, outputTokens, 'Generowanie streszczenia');
-    
     console.log('✅ Streszczenie wygenerowane');
-    return completion.choices[0].message.content;
+    return summary;
   } catch (error) {
-    console.error('❌ Błąd generowania streszczenia:', error);
+    console.error(`❌ Błąd generowania streszczenia (${model}):`, error);
     throw error;
   }
 }
 
-// Funkcja do generowania streszczenia z GPT-4o-mini
-async function generateSummaryMini(transcription) {
-  try {
-    console.log('📝 Generuję streszczenie (GPT-4o-mini)...');
-    
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        {
-          role: "system",
-          content: "Jesteś ekspertem w analizie i streszczaniu treści. Twoim zadaniem jest stworzenie zwięzłego, ale kompletnego streszczenia transkrypcji audio/wideo. Streszczenie powinno zawierać najważniejsze informacje i być napisane w języku polskim."
-        },
-        {
-          role: "user",
-          content: `Przeanalizuj poniższą transkrypcję i stwórz zwięzłe streszczenie:\n\n${transcription}`
-        }
-      ],
-      max_tokens: 500,
-      temperature: 0.7
-    });
-    
-    // Śledzenie kosztów
-    const inputTokens = completion.usage.prompt_tokens;
-    const outputTokens = completion.usage.completion_tokens;
-    addCost('gpt-4o-mini', inputTokens, outputTokens, 'Generowanie streszczenia (GPT-4o-mini)');
-    
-    console.log('✅ Streszczenie wygenerowane (GPT-4o-mini)');
-    return completion.choices[0].message.content;
-  } catch (error) {
-    console.error('❌ Błąd generowania streszczenia (GPT-4o-mini):', error);
-    throw error;
-  }
-}
-
-// Funkcja do generowania kluczowych punktów (używa GPT-4o-mini z limitem 128k tokenów)
+// Funkcja do generowania kluczowych punktów
 async function generateKeyPoints(transcription, summary = null) {
   try {
     console.log('🎯 Generuję kluczowe punkty...');
-    
-    // GPT-4o-mini ma limit 128k tokenów, więc możemy użyć pełnej transkrypcji
-    // Przybliżenie: 1 token ≈ 4 znaki, więc 128k tokenów ≈ 512k znaków
-    const transcriptionLength = transcription.length;
-    const estimatedTokens = Math.ceil(transcriptionLength / 4);
-    
-    let contentToAnalyze = transcription;
-    
-    // Jeśli transkrypcja jest dłuższa niż 500k znaków (≈125k tokenów), użyj streszczenia
-    if (estimatedTokens > 125000) {
-      if (summary) {
-        console.log('📝 Transkrypcja bardzo długa (>125k tokenów), używam streszczenia');
-        contentToAnalyze = summary;
-      } else {
-        console.log('⚠️ Transkrypcja bardzo długa, używam pierwszych 500k znaków');
-        contentToAnalyze = transcription.substring(0, 500000) + '\n\n[... transkrypcja została skrócona ...]';
-      }
-    } else {
-      console.log(`📝 Używam pełnej transkrypcji (${estimatedTokens.toLocaleString()} tokenów)`);
-    }
-    
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini", // GPT-4o-mini ma limit 128k tokenów
-      messages: [
-        {
-          role: "system",
-          content: "Jesteś ekspertem w analizie treści. Twoim zadaniem jest wyodrębnienie 3-5 najważniejszych punktów z transkrypcji. Każdy punkt powinien być zwięzły i konkretny. Odpowiedz w formacie listy."
-        },
-        {
-          role: "user",
-          content: `Wyodrębnij najważniejsze punkty z poniższej treści:\n\n${contentToAnalyze}`
-        }
-      ],
-      max_tokens: 500,
-      temperature: 0.5
+    const content = contentForAnalysis(transcription, summary, '\n\n[... transkrypcja została skrócona ...]');
+    const keyPoints = await chatCompletion({
+      model: MODELS.economy,
+      system: "Jesteś ekspertem w analizie treści. Twoim zadaniem jest wyodrębnienie 3-5 najważniejszych punktów z transkrypcji. Każdy punkt powinien być zwięzły i konkretny. Odpowiedz w formacie listy, po polsku.",
+      user: `Wyodrębnij najważniejsze punkty z poniższej treści:\n\n${content}`,
+      description: 'Generowanie kluczowych punktów'
     });
-    
-    // Śledzenie kosztów
-    const inputTokens = completion.usage.prompt_tokens;
-    const outputTokens = completion.usage.completion_tokens;
-    addCost('gpt-4o-mini', inputTokens, outputTokens, 'Generowanie kluczowych punktów');
-    
     console.log('✅ Kluczowe punkty wygenerowane');
-    return completion.choices[0].message.content;
+    return keyPoints;
   } catch (error) {
     console.error('❌ Błąd generowania kluczowych punktów:', error);
     throw error;
   }
 }
 
-// Funkcja do analizy sentymentu (używa GPT-4o-mini z limitem 128k tokenów)
+// Funkcja do analizy sentymentu
 async function analyzeSentiment(transcription, summary = null) {
   try {
     console.log('😊 Analizuję sentyment...');
-    
-    // GPT-4o-mini ma limit 128k tokenów, więc możemy użyć pełnej transkrypcji
-    const transcriptionLength = transcription.length;
-    const estimatedTokens = Math.ceil(transcriptionLength / 4);
-    
-    let contentToAnalyze = transcription;
-    
-    // Jeśli transkrypcja jest dłuższa niż 500k znaków (≈125k tokenów), użyj streszczenia
-    if (estimatedTokens > 125000) {
-      if (summary) {
-        console.log('📝 Transkrypcja bardzo długa (>125k tokenów), używam streszczenia');
-        contentToAnalyze = summary;
-      } else {
-        console.log('⚠️ Transkrypcja bardzo długa, używam pierwszych 500k znaków');
-        contentToAnalyze = transcription.substring(0, 500000);
-      }
-    } else {
-      console.log(`📝 Używam pełnej transkrypcji (${estimatedTokens.toLocaleString()} tokenów)`);
-    }
-    
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini", // GPT-4o-mini ma limit 128k tokenów
-      messages: [
-        {
-          role: "system",
-          content: "Jesteś ekspertem w analizie sentymentu. Przeanalizuj poniższy tekst i określ:\n1. Ogólny sentyment (pozytywny/neutralny/negatywny)\n2. Intensywność (1-10, gdzie 1=bardzo słaby, 10=bardzo silny)\n3. Krótkie uzasadnienie\nZwróć wyłącznie jeden obiekt JSON z polami: sentiment, intensity, reason (bez markdown, bez ```)."
-        },
-        {
-          role: "user",
-          content: `Przeanalizuj sentyment poniższego tekstu:\n\n${contentToAnalyze}`
-        }
-      ],
-      max_tokens: 300,
-      temperature: 0.3,
-      response_format: { type: 'json_object' }
+    const content = contentForAnalysis(transcription, summary);
+    const raw = await chatCompletion({
+      model: MODELS.economy,
+      system: "Jesteś ekspertem w analizie sentymentu. Przeanalizuj poniższy tekst i określ:\n1. Ogólny sentyment (pozytywny/neutralny/negatywny)\n2. Intensywność (1-10, gdzie 1=bardzo słaby, 10=bardzo silny)\n3. Krótkie uzasadnienie po polsku\nZwróć wyłącznie jeden obiekt JSON z polami: sentiment, intensity, reason (bez markdown, bez ```).",
+      user: `Przeanalizuj sentyment poniższego tekstu:\n\n${content}`,
+      maxTokens: 1000,
+      description: 'Analiza sentymentu',
+      json: true
     });
-    
-    // Śledzenie kosztów
-    const inputTokens = completion.usage.prompt_tokens;
-    const outputTokens = completion.usage.completion_tokens;
-    addCost('gpt-4o-mini', inputTokens, outputTokens, 'Analiza sentymentu');
-    
-    const raw = completion.choices[0].message.content;
     const parsed = parseAssistantJson(raw);
     console.log('✅ Analiza sentymentu zakończona');
     return parsed;
@@ -706,53 +702,19 @@ async function analyzeSentiment(transcription, summary = null) {
   }
 }
 
-// Funkcja do generowania pytań (używa GPT-4o-mini z limitem 128k tokenów)
+// Funkcja do generowania pytań
 async function generateQuestions(transcription, summary = null) {
   try {
     console.log('❓ Generuję pytania...');
-    
-    // GPT-4o-mini ma limit 128k tokenów, więc możemy użyć pełnej transkrypcji
-    const transcriptionLength = transcription.length;
-    const estimatedTokens = Math.ceil(transcriptionLength / 4);
-    
-    let contentToAnalyze = transcription;
-    
-    // Jeśli transkrypcja jest dłuższa niż 500k znaków (≈125k tokenów), użyj streszczenia
-    if (estimatedTokens > 125000) {
-      if (summary) {
-        console.log('📝 Transkrypcja bardzo długa (>125k tokenów), używam streszczenia');
-        contentToAnalyze = summary;
-      } else {
-        console.log('⚠️ Transkrypcja bardzo długa, używam pierwszych 500k znaków');
-        contentToAnalyze = transcription.substring(0, 500000);
-      }
-    } else {
-      console.log(`📝 Używam pełnej transkrypcji (${estimatedTokens.toLocaleString()} tokenów)`);
-    }
-    
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini", // GPT-4o-mini ma limit 128k tokenów
-      messages: [
-        {
-          role: "system",
-          content: "Jesteś ekspertem w tworzeniu pytań. Na podstawie poniższego tekstu wygeneruj 3-5 pytań, które:\n- Sprawdzają zrozumienie głównych tematów\n- Są różnorodne (otwarte i zamknięte)\n- Mogą być użyte do testów lub dyskusji\nOdpowiedz w formacie listy."
-        },
-        {
-          role: "user",
-          content: `Wygeneruj pytania na podstawie poniższego tekstu:\n\n${contentToAnalyze}`
-        }
-      ],
-      max_tokens: 500,
-      temperature: 0.6
+    const content = contentForAnalysis(transcription, summary);
+    const questions = await chatCompletion({
+      model: MODELS.economy,
+      system: "Jesteś ekspertem w tworzeniu pytań. Na podstawie poniższego tekstu wygeneruj 3-5 pytań, które:\n- Sprawdzają zrozumienie głównych tematów\n- Są różnorodne (otwarte i zamknięte)\n- Mogą być użyte do testów lub dyskusji\nOdpowiedz w formacie listy, po polsku.",
+      user: `Wygeneruj pytania na podstawie poniższego tekstu:\n\n${content}`,
+      description: 'Generowanie pytań'
     });
-    
-    // Śledzenie kosztów
-    const inputTokens = completion.usage.prompt_tokens;
-    const outputTokens = completion.usage.completion_tokens;
-    addCost('gpt-4o-mini', inputTokens, outputTokens, 'Generowanie pytań');
-    
     console.log('✅ Pytania wygenerowane');
-    return completion.choices[0].message.content;
+    return questions;
   } catch (error) {
     console.error('❌ Błąd generowania pytań:', error);
     throw error;
@@ -763,263 +725,218 @@ async function generateQuestions(transcription, summary = null) {
 async function translateText(text, targetLanguage = 'en') {
   try {
     console.log(`🌍 Tłumaczę na ${targetLanguage}...`);
-    
-    const completion = await openai.chat.completions.create({
-      model: "gpt-3.5-turbo",
-      messages: [
-        {
-          role: "system",
-          content: `Jesteś ekspertem w tłumaczeniach. Przetłumacz poniższy tekst na język ${targetLanguage}. Zachowaj oryginalny styl i ton.`
-        },
-        {
-          role: "user",
-          content: `Przetłumacz ten tekst na język ${targetLanguage}:\n\n${text}`
-        }
-      ],
-      max_tokens: 1000,
-      temperature: 0.3
+    const translation = await chatCompletion({
+      model: MODELS.economy,
+      system: `Jesteś ekspertem w tłumaczeniach. Przetłumacz poniższy tekst na język ${targetLanguage}. Zachowaj oryginalny styl i ton. Zwróć wyłącznie tłumaczenie.`,
+      user: text,
+      maxTokens: Math.max(2000, Math.ceil(text.length / 2)),
+      description: `Tłumaczenie na ${targetLanguage}`
     });
-    
-    // Śledzenie kosztów
-    const inputTokens = completion.usage.prompt_tokens;
-    const outputTokens = completion.usage.completion_tokens;
-    addCost('gpt-3.5-turbo', inputTokens, outputTokens, `Tłumaczenie na ${targetLanguage}`);
-    
     console.log('✅ Tłumaczenie zakończone');
-    return completion.choices[0].message.content;
+    return translation;
   } catch (error) {
     console.error('❌ Błąd tłumaczenia:', error);
     throw error;
   }
 }
 
-// Endpoint do przetwarzania plików
-app.post('/api/process', upload.single('file'), async (req, res) => {
+// Usuwa pliki tymczasowe bieżącego żądania oraz pliki starsze niż 1 godzina
+async function cleanupUploads(inputPath, audioPath) {
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'Brak pliku' });
+    await fs.remove(inputPath);
+    if (audioPath && audioPath !== inputPath) {
+      await fs.remove(audioPath);
     }
 
-    if (!isOpenAiKeyConfigured()) {
-      try {
-        await fs.remove(req.file.path);
-      } catch (_) { /* ignore */ }
-      return res.status(401).json({
-        error: 'Brak skonfigurowanego klucza OpenAI',
-        code: 'OPENAI_KEY_MISSING',
-        hint: 'Ustaw klucz w aplikacji albo OPENAI_API_KEY w pliku .env w katalogu głównym projektu.'
-      });
+    const uploadDir = path.join(__dirname, 'uploads');
+    const files = await fs.readdir(uploadDir);
+    const oneHourAgo = Date.now() - (60 * 60 * 1000);
+
+    for (const file of files) {
+      const filePath = path.join(uploadDir, file);
+      const stats = await fs.stat(filePath);
+      if (stats.mtime.getTime() < oneHourAgo) {
+        await fs.remove(filePath);
+        console.log(`🗑️ Usunięto stary plik: ${file}`);
+      }
     }
+  } catch (cleanupError) {
+    console.warn('⚠️ Błąd podczas czyszczenia plików:', cleanupError);
+  }
+}
 
-    // Inicjalizacja postępu
-    processingProgress = {
-      isProcessing: true,
-      currentStep: 'Rozpoczynam przetwarzanie...',
-      progress: 0,
-      startTime: Date.now(),
-      estimatedTime: null,
-      fileName: req.file.originalname
-    };
+const MISSING_KEY_RESPONSE = {
+  error: 'Brak skonfigurowanego klucza OpenAI',
+  code: 'OPENAI_KEY_MISSING',
+  hint: 'Ustaw klucz w aplikacji albo OPENAI_API_KEY w pliku .env w katalogu głównym projektu.'
+};
 
-    console.log(`📁 Przetwarzam plik: ${req.file.originalname}`);
-    
-    const inputPath = req.file.path;
-    const isVideo = req.file.mimetype.startsWith('video/');
-    let audioPath = inputPath;
+function startProgress(step, fileName) {
+  processingProgress = {
+    isProcessing: true,
+    currentStep: step,
+    progress: 0,
+    startTime: Date.now(),
+    estimatedTime: null,
+    fileName
+  };
+}
 
-    // Jeśli to wideo, konwertuj na audio
-    if (isVideo) {
-      updateProgress('Konwertuję wideo na audio...', 10);
-      console.log('🎬 Konwertuję wideo na audio...');
-      const audioFileName = path.basename(inputPath, path.extname(inputPath)) + '.mp3';
-      audioPath = path.join(path.dirname(inputPath), audioFileName);
-      await convertToAudio(inputPath, audioPath);
-    } else {
-      updateProgress('Przygotowuję plik audio...', 10);
-    }
+// Transkrypcja + analizy gotowego pliku audio (wspólne dla uploadu i YouTube)
+async function analyzeAudio(audioPath, summaryModel, language) {
+  updateProgress(`Transkrybuję audio (${MODELS.transcribe})...`, 25);
+  const transcription = await transcribeAudio(audioPath, language);
 
-    // Transkrypcja
-    updateProgress('Transkrybuję audio (Whisper)...', 25);
-    const transcription = await transcribeAudio(audioPath);
-    
-    // Generowanie streszczenia
-    updateProgress('Generuję streszczenie (GPT-4o)...', 50);
-    const summary = await generateSummary(transcription);
-    
-    // Generowanie kluczowych punktów (używamy streszczenia dla długich transkrypcji)
-    updateProgress('Generuję kluczowe punkty...', 65);
-    const keyPoints = await generateKeyPoints(transcription, summary);
-    
-    // Analiza sentymentu (używamy streszczenia dla długich transkrypcji)
-    updateProgress('Analizuję sentyment...', 75);
-    const sentiment = await analyzeSentiment(transcription, summary);
-    
-    // Generowanie pytań (używamy streszczenia dla długich transkrypcji)
-    updateProgress('Generuję pytania...', 85);
-    const questions = await generateQuestions(transcription, summary);
+  updateProgress(`Generuję streszczenie (${summaryModel})...`, 50);
+  const summary = await generateSummary(transcription, summaryModel);
 
-    // Czyszczenie plików tymczasowych
+  updateProgress('Generuję kluczowe punkty...', 65);
+  const keyPoints = await generateKeyPoints(transcription, summary);
+
+  updateProgress('Analizuję sentyment...', 75);
+  const sentiment = await analyzeSentiment(transcription, summary);
+
+  updateProgress('Generuję pytania...', 85);
+  const questions = await generateQuestions(transcription, summary);
+
+  updateProgress('Finalizuję wyniki...', 100);
+  processingProgress.isProcessing = false;
+
+  return {
+    success: true,
+    transcription,
+    summary,
+    keyPoints: keyPoints.split('\n').filter(point => point.trim()),
+    sentiment,
+    questions: questions.split('\n').filter(q => q.trim()),
+    model: summaryModel
+  };
+}
+
+// Wspólna obsługa przetwarzania pliku; summaryModel zależy od wybranego trybu
+function processHandler(summaryModel) {
+  return async (req, res) => {
+    let inputPath = null;
+    let audioPath = null;
     try {
-      await fs.remove(inputPath);
-      if (isVideo && audioPath !== inputPath) {
-        await fs.remove(audioPath);
+      if (!req.file) {
+        return res.status(400).json({ error: 'Brak pliku' });
       }
-      
-      // Dodatkowe czyszczenie - usuń pliki starsze niż 1 godzina
-      const uploadDir = path.join(__dirname, 'uploads');
-      const files = await fs.readdir(uploadDir);
-      const oneHourAgo = Date.now() - (60 * 60 * 1000);
-      
-      for (const file of files) {
-        const filePath = path.join(uploadDir, file);
-        const stats = await fs.stat(filePath);
-        if (stats.mtime.getTime() < oneHourAgo) {
-          await fs.remove(filePath);
-          console.log(`🗑️ Usunięto stary plik: ${file}`);
-        }
+      inputPath = req.file.path;
+
+      if (!isOpenAiKeyConfigured()) {
+        await fs.remove(inputPath).catch(() => {});
+        return res.status(401).json(MISSING_KEY_RESPONSE);
       }
-    } catch (cleanupError) {
-      console.warn('⚠️ Błąd podczas czyszczenia plików:', cleanupError);
+
+      startProgress(`Rozpoczynam przetwarzanie (${summaryModel})...`, req.file.originalname);
+
+      console.log(`📁 Przetwarzam plik (${summaryModel}): ${req.file.originalname}`);
+
+      const isVideo = req.file.mimetype.startsWith('video/');
+      audioPath = inputPath;
+
+      // Jeśli to wideo, konwertuj na audio
+      if (isVideo) {
+        updateProgress('Konwertuję wideo na audio...', 10);
+        console.log('🎬 Konwertuję wideo na audio...');
+        const audioFileName = path.basename(inputPath, path.extname(inputPath)) + '.mp3';
+        audioPath = path.join(path.dirname(inputPath), audioFileName);
+        await convertToAudio(inputPath, audioPath);
+      } else {
+        updateProgress('Przygotowuję plik audio...', 10);
+      }
+
+      const result = await analyzeAudio(audioPath, summaryModel, resolveLanguage(req.body.language));
+      res.json({ ...result, originalFileName: req.file.originalname });
+    } catch (error) {
+      console.error(`❌ Błąd przetwarzania (${summaryModel}):`, error);
+      processingProgress.isProcessing = false;
+      processingProgress.currentStep = 'Błąd przetwarzania';
+      res.status(500).json({
+        error: 'Błąd podczas przetwarzania pliku',
+        details: error.message
+      });
+    } finally {
+      if (inputPath) {
+        await cleanupUploads(inputPath, audioPath);
+      }
     }
+  };
+}
 
-    // Finalizacja postępu
-    updateProgress('Finalizuję wyniki...', 100);
-    processingProgress.isProcessing = false;
+// Tryb "jakość" i tryb ekonomiczny (nazwy endpointów zachowane dla zgodności)
+app.post('/api/process', upload.single('file'), processHandler(MODELS.quality));
+app.post('/api/process-mini', upload.single('file'), processHandler(MODELS.economy));
 
-    res.json({
-      success: true,
-      transcription,
-      summary,
-      keyPoints: keyPoints.split('\n').filter(point => point.trim()),
-      sentiment,
-      questions: questions.split('\n').filter(q => q.trim()),
-      originalFileName: req.file.originalname
-    });
+function sendYouTubeError(res, error) {
+  const isYouTube = error instanceof YouTubeError;
+  res.status(isYouTube ? error.status : 500).json({
+    error: isYouTube ? error.message : 'Błąd podczas przetwarzania filmu z YouTube',
+    details: error.message
+  });
+}
 
+// Dane filmu i szacowany koszt — przed uruchomieniem płatnej transkrypcji (klucz niepotrzebny)
+app.post('/api/youtube/info', async (req, res) => {
+  try {
+    const video = await getVideoInfo(normalizeYouTubeUrl(req.body.url));
+    const minutes = video.durationSeconds / 60;
+    // ~0,5 MB na minutę przy audio ≈64 kb/s
+    const estimate = estimateCosts(minutes * 0.5 * 1024 * 1024, minutes);
+    res.json({ success: true, video, estimate });
   } catch (error) {
-    console.error('❌ Błąd przetwarzania:', error);
-    processingProgress.isProcessing = false;
-    processingProgress.currentStep = 'Błąd przetwarzania';
-    res.status(500).json({ 
-      error: 'Błąd podczas przetwarzania pliku',
-      details: error.message 
-    });
+    console.error('❌ Błąd pobierania danych z YouTube:', error.message);
+    sendYouTubeError(res, error);
   }
 });
 
-// Endpoint do przetwarzania plików z GPT-4o-mini
-app.post('/api/process-mini', upload.single('file'), async (req, res) => {
+// Pobranie audio z YouTube, transkrypcja i analizy; mode: 'economy' (domyślnie) | 'quality', language: 'pl' (domyślnie) | 'en'
+app.post('/api/process-youtube', async (req, res) => {
+  let jobDir = null;
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'Brak pliku' });
-    }
-
+    const url = normalizeYouTubeUrl(req.body.url);
     if (!isOpenAiKeyConfigured()) {
-      try {
-        await fs.remove(req.file.path);
-      } catch (_) { /* ignore */ }
-      return res.status(401).json({
-        error: 'Brak skonfigurowanego klucza OpenAI',
-        code: 'OPENAI_KEY_MISSING',
-        hint: 'Ustaw klucz w aplikacji albo OPENAI_API_KEY w pliku .env w katalogu głównym projektu.'
-      });
+      return res.status(401).json(MISSING_KEY_RESPONSE);
     }
+    const summaryModel = req.body.mode === 'quality' ? MODELS.quality : MODELS.economy;
 
-    // Inicjalizacja postępu
-    processingProgress = {
-      isProcessing: true,
-      currentStep: 'Rozpoczynam przetwarzanie (GPT-4o-mini)...',
-      progress: 0,
-      startTime: Date.now(),
-      estimatedTime: null,
-      fileName: req.file.originalname
-    };
+    startProgress('Sprawdzam film na YouTube...', url);
+    const video = await getVideoInfo(url);
+    processingProgress.fileName = video.title;
 
-    console.log(`📁 Przetwarzam plik (GPT-4o-mini): ${req.file.originalname}`);
-    
-    const inputPath = req.file.path;
-    const isVideo = req.file.mimetype.startsWith('video/');
-    let audioPath = inputPath;
+    updateProgress('Pobieram audio z YouTube...', 5);
+    const uploadDir = path.join(__dirname, 'uploads');
+    await fs.ensureDir(uploadDir);
+    // Osobny katalog na zadanie: pobrany plik i jego kompresje/części znikają razem
+    jobDir = await fs.mkdtemp(path.join(uploadDir, 'youtube-'));
 
-    // Jeśli to wideo, konwertuj na audio
-    if (isVideo) {
-      updateProgress('Konwertuję wideo na audio...', 10);
-      console.log('🎬 Konwertuję wideo na audio...');
-      const audioFileName = path.basename(inputPath, path.extname(inputPath)) + '.mp3';
-      audioPath = path.join(path.dirname(inputPath), audioFileName);
-      await convertToAudio(inputPath, audioPath);
-    } else {
-      updateProgress('Przygotowuję plik audio...', 10);
-    }
-
-    // Transkrypcja
-    updateProgress('Transkrybuję audio (Whisper)...', 25);
-    const transcription = await transcribeAudio(audioPath);
-    
-    // Generowanie streszczenia z GPT-4o-mini
-    updateProgress('Generuję streszczenie (GPT-4o-mini)...', 50);
-    const summary = await generateSummaryMini(transcription);
-    
-    // Generowanie kluczowych punktów (używamy streszczenia dla długich transkrypcji)
-    updateProgress('Generuję kluczowe punkty...', 65);
-    const keyPoints = await generateKeyPoints(transcription, summary);
-    
-    // Analiza sentymentu (używamy streszczenia dla długich transkrypcji)
-    updateProgress('Analizuję sentyment...', 75);
-    const sentiment = await analyzeSentiment(transcription, summary);
-    
-    // Generowanie pytań (używamy streszczenia dla długich transkrypcji)
-    updateProgress('Generuję pytania...', 85);
-    const questions = await generateQuestions(transcription, summary);
-
-    // Czyszczenie plików tymczasowych
-    try {
-      await fs.remove(inputPath);
-      if (isVideo && audioPath !== inputPath) {
-        await fs.remove(audioPath);
+    let lastStep = 0;
+    const audioPath = await downloadAudio(url, jobDir, (percent) => {
+      const step = Math.floor(percent / 10);
+      if (step > lastStep) {
+        lastStep = step;
+        updateProgress(`Pobieram audio z YouTube (${Math.round(percent)}%)...`, 5 + step * 2);
       }
-      
-      // Dodatkowe czyszczenie - usuń pliki starsze niż 1 godzina
-      const uploadDir = path.join(__dirname, 'uploads');
-      const files = await fs.readdir(uploadDir);
-      const oneHourAgo = Date.now() - (60 * 60 * 1000);
-      
-      for (const file of files) {
-        const filePath = path.join(uploadDir, file);
-        const stats = await fs.stat(filePath);
-        if (stats.mtime.getTime() < oneHourAgo) {
-          await fs.remove(filePath);
-          console.log(`🗑️ Usunięto stary plik: ${file}`);
-        }
-      }
-    } catch (cleanupError) {
-      console.warn('⚠️ Błąd podczas czyszczenia plików:', cleanupError);
-    }
-
-    // Finalizacja postępu
-    updateProgress('Finalizuję wyniki...', 100);
-    processingProgress.isProcessing = false;
-
-    res.json({
-      success: true,
-      transcription,
-      summary,
-      keyPoints: keyPoints.split('\n').filter(point => point.trim()),
-      sentiment,
-      questions: questions.split('\n').filter(q => q.trim()),
-      originalFileName: req.file.originalname,
-      model: 'gpt-4o-mini'
     });
 
+    const result = await analyzeAudio(audioPath, summaryModel, resolveLanguage(req.body.language));
+    res.json({ ...result, originalFileName: video.title, source: video });
   } catch (error) {
-    console.error('❌ Błąd przetwarzania (GPT-4o-mini):', error);
+    console.error('❌ Błąd przetwarzania filmu z YouTube:', error);
     processingProgress.isProcessing = false;
     processingProgress.currentStep = 'Błąd przetwarzania';
-    res.status(500).json({ 
-      error: 'Błąd podczas przetwarzania pliku',
-      details: error.message 
-    });
+    sendYouTubeError(res, error);
+  } finally {
+    if (jobDir) {
+      await cleanupUploads(jobDir);
+    }
   }
+});
+
+// Aktualnie używane modele (dla frontendu)
+app.get('/api/models', (req, res) => {
+  res.json({ success: true, models: MODELS });
 });
 
 // Endpoint testowy

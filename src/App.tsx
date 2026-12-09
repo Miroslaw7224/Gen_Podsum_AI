@@ -33,25 +33,54 @@ interface CostData {
 interface CostEstimate {
   estimatedDurationMinutes: number;
   estimatedTokens: number;
+  models: ModelConfig;
   estimates: {
-    whisper: { model: string; cost: number; description: string; needsCompression?: boolean };
-    gpt4_summary: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
-    gpt4o_mini_summary: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
-    gpt35_summary: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
-    gpt35_analysis: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
+    transcription: { model: string; cost: number; description: string; needsCompression?: boolean };
+    quality_summary: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
+    economy_summary: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
+    analysis: { model: string; inputTokens: number; outputTokens: number; cost: number; description: string };
   };
   needsCompression?: boolean;
-  totalCost: number;
-  totalCostGpt4oMini: number;
-  totalCostGpt35: number;
+  totalCostQuality: number;
+  totalCostEconomy: number;
   breakdown: {
-    whisper: number;
-    gpt4_summary: number;
-    gpt4o_mini_summary: number;
-    gpt35_summary: number;
+    transcription: number;
+    quality_summary: number;
+    economy_summary: number;
     analysis: number;
   };
 }
+
+interface ModelConfig {
+  transcribe: string;
+  quality: string;
+  economy: string;
+}
+
+const DEFAULT_MODELS: ModelConfig = {
+  transcribe: 'gpt-transcribe',
+  quality: 'gpt-6.1-terra',
+  economy: 'gpt-6-luna'
+};
+
+interface YouTubePreview {
+  video: {
+    id: string;
+    title: string;
+    uploader: string;
+    durationSeconds: number;
+    thumbnail: string | null;
+  };
+  estimate: CostEstimate;
+}
+
+const formatDuration = (seconds: number) => {
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = String(total % 60).padStart(2, '0');
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
+};
 
 interface ProcessingProgress {
   isProcessing: boolean;
@@ -65,6 +94,10 @@ interface ProcessingProgress {
 function App() {
   const [showLanding, setShowLanding] = useState(true);
   const [file, setFile] = useState<File | null>(null);
+  const [source, setSource] = useState<'file' | 'youtube'>('file');
+  const [youtubeUrl, setYoutubeUrl] = useState('');
+  const [youtubePreview, setYoutubePreview] = useState<YouTubePreview | null>(null);
+  const [isCheckingVideo, setIsCheckingVideo] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [result, setResult] = useState<SummaryResult | null>(null);
   const [copied, setCopied] = useState(false);
@@ -73,7 +106,9 @@ function App() {
   const [showCosts, setShowCosts] = useState(false);
   const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null);
   const [showEstimate, setShowEstimate] = useState(false);
-  const [selectedModel, setSelectedModel] = useState<'gpt-4o' | 'gpt-4o-mini'>('gpt-4o');
+  const [selectedModel, setSelectedModel] = useState<'quality' | 'economy'>('economy');
+  const [language, setLanguage] = useState<'pl' | 'en'>('pl');
+  const [models, setModels] = useState<ModelConfig>(DEFAULT_MODELS);
   const [processingProgress, setProcessingProgress] = useState<ProcessingProgress>({
     isProcessing: false,
     currentStep: '',
@@ -101,8 +136,32 @@ function App() {
     }
   };
 
+  const canSubmit = source === 'file' ? !!file : !!youtubeUrl.trim();
+
+  const checkVideo = async () => {
+    if (!youtubeUrl.trim() || isCheckingVideo) return;
+
+    setIsCheckingVideo(true);
+    setError(null);
+    setYoutubePreview(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/youtube/info`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: youtubeUrl })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Nie udało się pobrać danych filmu');
+      setYoutubePreview({ video: data.video, estimate: data.estimate });
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Nieznany błąd');
+    } finally {
+      setIsCheckingVideo(false);
+    }
+  };
+
   const handleSubmit = async () => {
-    if (!file) return;
+    if (!canSubmit) return;
 
     jobInFlightRef.current = true;
     setIsProcessing(true);
@@ -115,23 +174,33 @@ function App() {
       progress: 0,
       startTime: Date.now(),
       estimatedTime: null,
-      fileName: file.name
+      fileName: source === 'file' ? file!.name : youtubePreview?.video.title || youtubeUrl
     });
 
     // Poczekaj chwilę, żeby frontend zaktualizował się
     await new Promise(resolve => setTimeout(resolve, 100));
 
     try {
-      // Tworzenie FormData dla upload pliku
-      const formData = new FormData();
-      formData.append('file', file);
+      let response: Response;
+      if (source === 'youtube') {
+        response = await fetch(`${API_BASE_URL}/api/process-youtube`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: youtubeUrl, mode: selectedModel, language })
+        });
+      } else {
+        // Tworzenie FormData dla upload pliku
+        const formData = new FormData();
+        formData.append('file', file!);
+        formData.append('language', language);
 
-      // Wysyłanie pliku do API
-      const endpoint = selectedModel === 'gpt-4o-mini' ? '/api/process-mini' : '/api/process';
-      const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-        method: 'POST',
-        body: formData,
-      });
+        // Wysyłanie pliku do API
+        const endpoint = selectedModel === 'economy' ? '/api/process-mini' : '/api/process';
+        response = await fetch(`${API_BASE_URL}${endpoint}`, {
+          method: 'POST',
+          body: formData,
+        });
+      }
 
       if (!response.ok) {
         const errorData = await response.json();
@@ -267,10 +336,24 @@ function App() {
     }
   };
 
-  // Pobierz koszty i sprawdź klucz przy załadowaniu komponentu
+  // Pobierz modele używane przez backend
+  const fetchModels = async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/models`);
+      if (response.ok) {
+        const data = await response.json();
+        if (data.models) setModels(data.models);
+      }
+    } catch (error) {
+      console.error('Błąd pobierania listy modeli:', error);
+    }
+  };
+
+  // Pobierz koszty, modele i sprawdź klucz przy załadowaniu komponentu
   useEffect(() => {
     fetchCosts();
     checkApiKey();
+    fetchModels();
   }, []);
 
   // Postęp na żywo: polling dopóki trwa żądanie (upload + praca serwera).
@@ -291,7 +374,7 @@ function App() {
           ...srv,
           isProcessing: srv.isProcessing || jobInFlightRef.current,
           currentStep: waitingUpload
-            ? 'Przesyłanie pliku na serwer…'
+            ? (source === 'youtube' ? 'Łączenie z serwerem…' : 'Przesyłanie pliku na serwer…')
             : srv.currentStep || prev.currentStep,
           progress: srv.isProcessing ? srv.progress : waitingUpload ? Math.max(prev.progress, 3) : srv.progress,
           fileName: srv.fileName || prev.fileName,
@@ -306,7 +389,7 @@ function App() {
     void pullProgress();
     const interval = setInterval(() => void pullProgress(), 600);
     return () => clearInterval(interval);
-  }, [isProcessing]);
+  }, [isProcessing, source]);
 
   // Funkcja do szacowania kosztów
   const estimateCosts = async (fileSize: number, duration?: number, isVideo?: boolean) => {
@@ -413,7 +496,7 @@ function App() {
               <div className="demo-banner-text">
                 <strong>API Key skonfigurowany</strong>
                 <p>
-                  Klucz pochodzi z pliku <code>.env</code> na serwerze albo został ustawiony w tej sesji w aplikacji — możesz przetwarzać pliki (Whisper, GPT).
+                  Klucz pochodzi z pliku <code>.env</code> na serwerze albo został ustawiony w tej sesji w aplikacji — możesz przetwarzać pliki (transkrypcja + analiza OpenAI).
                 </p>
               </div>
               <button
@@ -555,13 +638,10 @@ function App() {
                       <strong>Szacowane tokeny:</strong> {costEstimate?.estimatedTokens?.toLocaleString() || '0'}
                     </div>
                     <div className="estimate-stat">
-                      <strong>Koszt z GPT-4:</strong> ${costEstimate?.totalCost?.toFixed(6) || '0.000000'}
+                      <strong>Koszt – tryb ekonomiczny ({models.economy}):</strong> ${costEstimate?.totalCostEconomy?.toFixed(6) || '0.000000'}
                     </div>
                     <div className="estimate-stat">
-                      <strong>Koszt z GPT-4o-mini:</strong> ${costEstimate?.totalCostGpt4oMini?.toFixed(6) || '0.000000'}
-                    </div>
-                    <div className="estimate-stat">
-                      <strong>Koszt z GPT-3.5:</strong> ${costEstimate?.totalCostGpt35?.toFixed(6) || '0.000000'}
+                      <strong>Koszt – tryb jakość ({models.quality}):</strong> ${costEstimate?.totalCostQuality?.toFixed(6) || '0.000000'}
                     </div>
                   </div>
                   
@@ -569,25 +649,21 @@ function App() {
                     <h5>Szczegółowy podział:</h5>
                     <div className="breakdown-item">
                       <span>
-                        🎤 Transkrypcja (Whisper)
+                        🎤 Transkrypcja ({models.transcribe})
                         {costEstimate?.needsCompression && <span className="compression-warning"> ⚠️ (wymaga kompresji)</span>}
                       </span>
-                      <span>${costEstimate?.breakdown?.whisper?.toFixed(6) || '0.000000'}</span>
+                      <span>${costEstimate?.breakdown?.transcription?.toFixed(6) || '0.000000'}</span>
                     </div>
                     <div className="breakdown-item">
-                      <span>📝 Streszczenie (GPT-4):</span>
-                      <span>${costEstimate?.breakdown?.gpt4_summary?.toFixed(6) || '0.000000'}</span>
+                      <span>📝 Streszczenie ({models.economy}):</span>
+                      <span>${costEstimate?.breakdown?.economy_summary?.toFixed(6) || '0.000000'}</span>
                     </div>
                     <div className="breakdown-item">
-                      <span>📝 Streszczenie (GPT-4o-mini):</span>
-                      <span>${costEstimate?.breakdown?.gpt4o_mini_summary?.toFixed(6) || '0.000000'}</span>
+                      <span>📝 Streszczenie ({models.quality}):</span>
+                      <span>${costEstimate?.breakdown?.quality_summary?.toFixed(6) || '0.000000'}</span>
                     </div>
                     <div className="breakdown-item">
-                      <span>📝 Streszczenie (GPT-3.5):</span>
-                      <span>${costEstimate?.breakdown?.gpt35_summary?.toFixed(6) || '0.000000'}</span>
-                    </div>
-                    <div className="breakdown-item">
-                      <span>🔍 Analiza (sentyment + pytania):</span>
+                      <span>🔍 Analiza (punkty + sentyment + pytania, {models.economy}):</span>
                       <span>${costEstimate?.breakdown?.analysis?.toFixed(6) || '0.000000'}</span>
                     </div>
                   </div>
@@ -599,8 +675,81 @@ function App() {
 
         <div className="card">
           <h2>V3 - Advanced AI Analysis</h2>
-          <p>Upload pliku audio/wideo i otrzymaj pełną analizę: transkrypcję, streszczenie, sentyment, pytania i więcej!</p>
-          
+          <p>Wgraj plik audio/wideo albo wklej link z YouTube i otrzymaj pełną analizę: transkrypcję, streszczenie, sentyment, pytania i więcej!</p>
+
+          <div className="source-tabs">
+            {(['file', 'youtube'] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                className={`btn source-tab ${source === value ? 'active' : ''}`}
+                aria-pressed={source === value}
+                disabled={isProcessing || isCheckingVideo}
+                onClick={() => {
+                  setSource(value);
+                  setError(null);
+                }}
+              >
+                {value === 'file' ? 'Plik z dysku' : 'Link YouTube'}
+              </button>
+            ))}
+          </div>
+
+          {source === 'youtube' && (
+            <div className="youtube-source">
+              <div className="youtube-input-row">
+                <input
+                  type="url"
+                  className="youtube-input"
+                  aria-label="Link do filmu na YouTube"
+                  placeholder="https://www.youtube.com/watch?v=..."
+                  value={youtubeUrl}
+                  disabled={isProcessing || isCheckingVideo}
+                  onChange={(e) => {
+                    setYoutubeUrl(e.target.value);
+                    setYoutubePreview(null);
+                    setResult(null);
+                    setError(null);
+                  }}
+                  onKeyDown={(e) => e.key === 'Enter' && checkVideo()}
+                />
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={checkVideo}
+                  disabled={!youtubeUrl.trim() || isProcessing || isCheckingVideo}
+                >
+                  {isCheckingVideo ? 'Sprawdzam...' : 'Sprawdź film'}
+                </button>
+              </div>
+
+              {youtubePreview && (
+                <div className="youtube-preview">
+                  {youtubePreview.video.thumbnail && (
+                    <img src={youtubePreview.video.thumbnail} alt="" />
+                  )}
+                  <div>
+                    <strong>{youtubePreview.video.title}</strong>
+                    <span>
+                      {youtubePreview.video.uploader} · {formatDuration(youtubePreview.video.durationSeconds)}
+                    </span>
+                    <span>
+                      Szacowany koszt: ${(selectedModel === 'economy'
+                        ? youtubePreview.estimate.totalCostEconomy
+                        : youtubePreview.estimate.totalCostQuality).toFixed(4)}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              <p className="youtube-note">
+                Serwer pobiera tylko ścieżkę audio i usuwa ją po przetworzeniu. Przetwarzaj filmy, do których masz prawo.
+              </p>
+            </div>
+          )}
+
+          {source === 'file' && (
+          <>
           <div className="supported-formats">
             <h4>Obsługiwane formaty:</h4>
             <div className="format-list">
@@ -634,6 +783,32 @@ function App() {
               )}
             </label>
           </div>
+          </>
+          )}
+
+          <div className="model-selection">
+            <h4>Język nagrania:</h4>
+            <div className="model-options language-options">
+              {([['pl', 'Polski'], ['en', 'Angielski']] as const).map(([value, label]) => (
+                <label key={value} className="model-option">
+                  <input
+                    type="radio"
+                    name="language"
+                    value={value}
+                    checked={language === value}
+                    disabled={isProcessing}
+                    onChange={() => setLanguage(value)}
+                  />
+                  <div className="model-info">
+                    <strong>{label}</strong>
+                  </div>
+                </label>
+              ))}
+            </div>
+            <p className="language-note">
+              Transkrypcja powstaje w języku nagrania, a streszczenie i analizy po polsku.
+            </p>
+          </div>
 
           <div className="model-selection">
             <h4>Wybierz model AI:</h4>
@@ -642,26 +817,26 @@ function App() {
                 <input
                   type="radio"
                   name="model"
-                  value="gpt-4o"
-                  checked={selectedModel === 'gpt-4o'}
-                  onChange={(e) => setSelectedModel(e.target.value as 'gpt-4o' | 'gpt-4o-mini')}
+                  value="economy"
+                  checked={selectedModel === 'economy'}
+                  onChange={() => setSelectedModel('economy')}
                 />
                 <div className="model-info">
-                  <strong>GPT-4o</strong>
-                  <span className="model-description">Najwyższa jakość, wyższy koszt</span>
+                  <strong>{models.economy}</strong>
+                  <span className="model-description">Szybki i ekonomiczny (zalecany)</span>
                 </div>
               </label>
               <label className="model-option">
                 <input
                   type="radio"
                   name="model"
-                  value="gpt-4o-mini"
-                  checked={selectedModel === 'gpt-4o-mini'}
-                  onChange={(e) => setSelectedModel(e.target.value as 'gpt-4o' | 'gpt-4o-mini')}
+                  value="quality"
+                  checked={selectedModel === 'quality'}
+                  onChange={() => setSelectedModel('quality')}
                 />
                 <div className="model-info">
-                  <strong>GPT-4o-mini</strong>
-                  <span className="model-description">Szybki i ekonomiczny</span>
+                  <strong>{models.quality}</strong>
+                  <span className="model-description">Lepsze streszczenie, wyższy koszt</span>
                 </div>
               </label>
             </div>
@@ -670,7 +845,7 @@ function App() {
           <button
             className="btn submit-btn"
             onClick={handleSubmit}
-            disabled={!file || isProcessing}
+            disabled={!canSubmit || isProcessing || isCheckingVideo}
           >
             {isProcessing ? 'Przetwarzanie...' : 'Generuj podsumowanie'}
           </button>

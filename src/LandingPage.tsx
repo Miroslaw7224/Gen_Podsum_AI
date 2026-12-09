@@ -135,7 +135,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStartApp }) => {
                 <span>Rozwiązanie</span>
               </h3>
               <p>
-                Gen Podsum AI automatycznie przetwarza nagrania używając Whisper API do transkrypcji 
+                Gen Podsum AI automatycznie przetwarza nagrania używając OpenAI gpt-transcribe do transkrypcji 
                 i GPT do generowania inteligentnych streszczeń. Otrzymujesz pełny tekst, zwięzłe podsumowanie 
                 i listę kluczowych punktów — wszystko w kilka sekund. Możesz kopiować, pobierać i przeszukiwać wyniki.
               </p>
@@ -153,9 +153,9 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStartApp }) => {
           <div className="features-grid">
             <div className="feature-card">
               <span className="feature-icon">🎙️</span>
-              <h3>Transkrypcja Whisper</h3>
+              <h3>Transkrypcja AI</h3>
               <p>
-                Najlepsza jakość rozpoznawania mowy dzięki OpenAI Whisper. 
+                Wysoka jakość rozpoznawania mowy dzięki OpenAI gpt-transcribe. 
                 Obsługa polskiego i angielskiego z dokładnością 95%+. 
                 Automatyczna konwersja wideo na audio.
               </p>
@@ -199,7 +199,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStartApp }) => {
             <div className="tech-tag">TypeScript</div>
             <div className="tech-tag">Node.js</div>
             <div className="tech-tag">Express.js</div>
-            <div className="tech-tag">OpenAI Whisper</div>
+            <div className="tech-tag">OpenAI gpt-transcribe</div>
             <div className="tech-tag">GPT API</div>
             <div className="tech-tag">FFmpeg</div>
             <div className="tech-tag">Multer</div>
@@ -232,7 +232,7 @@ const LandingPage: React.FC<LandingPageProps> = ({ onStartApp }) => {
               <div className="arch-node">
                 <div className="arch-node-icon">🎙️</div>
                 <h4>Transkrypcja</h4>
-                <p>Whisper API</p>
+                <p>OpenAI gpt-transcribe</p>
               </div>
               <div className="arch-arrow">→</div>
               <div className="arch-node">

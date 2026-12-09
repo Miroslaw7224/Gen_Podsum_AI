@@ -11,6 +11,9 @@ yarn-error.log*
 .env.test.local
 .env.production.local
 
+# yt-dlp (pobierany przez npm run setup:ytdlp)
+bin/
+
 # Uploads
 uploads/
 *.mp3
